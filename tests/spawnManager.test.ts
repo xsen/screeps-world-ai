@@ -1,0 +1,168 @@
+import {
+  buildDefenderBody,
+  buildEmergencyBody,
+  buildHaulerBody,
+  buildMinerBody,
+  buildRcl8MaintainerBody,
+  buildUpgraderBody,
+  buildWallBuilderBody,
+  buildWorkerBody,
+  calcBodyCost,
+} from "../src/colony/BodyBuilder.ts";
+import { SpawnQueue } from "../src/colony/SpawnManager.ts";
+import { Priority } from "../src/constants/priorities.ts";
+import { describe, expect, it } from "vitest";
+import type { SpawnRequest } from "../src/types/spawn.ts";
+
+const BODY_BUILDERS = {
+  miner: buildMinerBody,
+  hauler: buildHaulerBody,
+  worker: buildWorkerBody,
+  upgrader: buildUpgraderBody,
+  rcl8Maintainer: buildRcl8MaintainerBody,
+  wallbuilder: buildWallBuilderBody,
+  defender: buildDefenderBody,
+  emergency: buildEmergencyBody,
+} as const;
+
+function request(id: string, priority: number, body: BodyPartConstant[]): SpawnRequest {
+  return { id, colony: "1,1", role: "hauler", priority, body };
+}
+
+describe("calcBodyCost", () => {
+  it("sums the energy each part costs to spawn", () => {
+    expect(calcBodyCost(["work", "carry", "move"])).toBe(200);
+    expect(calcBodyCost([])).toBe(0);
+  });
+});
+
+describe("BodyBuilder", () => {
+  it("never exceeds the budget or the 50 part cap", () => {
+    for (const [role, buildBody] of Object.entries(BODY_BUILDERS)) {
+      for (const budget of [0, 40, 50, 100, 300, 900, 1500, 5000, 100_000]) {
+        const body = buildBody(budget);
+        const cost = calcBodyCost(body);
+
+        expect(body.length, `${role} @ ${budget}`).toBeLessThanOrEqual(50);
+        expect(cost, `${role} @ ${budget}`).toBeLessThanOrEqual(budget);
+      }
+    }
+  });
+
+  it("returns an empty body when the colony cannot afford a single part", () => {
+    for (const [role, buildBody] of Object.entries(BODY_BUILDERS)) {
+      expect(buildBody(5), role).toEqual([]);
+    }
+  });
+
+  it("caps miner WORK parts at 5 and scales up to 5W 1C 3M", () => {
+    const small = buildMinerBody(300);
+    const ideal = buildMinerBody(700);
+    const large = buildMinerBody(5000);
+
+    expect(calcBodyCost(small)).toBeLessThanOrEqual(300);
+    expect(small.filter((p) => p === "work").length).toBe(2);
+    expect(ideal.filter((p) => p === "work").length).toBe(5);
+    expect(ideal.filter((p) => p === "carry").length).toBe(1);
+    expect(ideal.filter((p) => p === "move").length).toBe(3);
+    expect(large.filter((p) => p === "work").length).toBe(5);
+  });
+
+  it("uses 2:1 CARRY:MOVE for road haulers and 1:1 offroad", () => {
+    const roadHauler = buildHaulerBody(600, true);
+    const offroadHauler = buildHaulerBody(600, false);
+
+    expect(roadHauler.filter((p) => p === "carry").length).toBe(8);
+    expect(roadHauler.filter((p) => p === "move").length).toBe(4);
+    expect(offroadHauler.filter((p) => p === "carry").length).toBe(6);
+    expect(offroadHauler.filter((p) => p === "move").length).toBe(6);
+  });
+
+  it("caps RCL 1-7 upgrader at 15 WORK and keeps RCL 8 maintainer at 1 WORK", () => {
+    const upgrader = buildUpgraderBody(10_000);
+    const maintainer = buildRcl8MaintainerBody(10_000);
+
+    expect(upgrader.filter((p) => p === "work").length).toBe(15);
+    expect(maintainer.filter((p) => p === "work").length).toBe(1);
+    expect(maintainer.filter((p) => p === "carry").length).toBe(4);
+  });
+
+  it("spends the whole budget on the emergency body", () => {
+    const body = buildEmergencyBody(100);
+
+    expect(calcBodyCost(body)).toBe(100);
+    expect(body).toEqual(["move", "carry"]);
+  });
+
+  it("caps a huge budget at 50 parts", () => {
+    expect(buildWallBuilderBody(100_000).length).toBe(50);
+  });
+});
+
+describe("SpawnQueue", () => {
+  it("picks the highest priority request the colony can afford", () => {
+    const queue = new SpawnQueue();
+    queue.enqueue(request("worker", Priority.BUILD, ["work", "carry", "move"]));
+    queue.enqueue(request("recovery", Priority.EMERGENCY, ["move", "carry"]));
+
+    const picked = queue.popNextAffordable("1,1", 1000, 1000);
+
+    expect(picked?.id).toBe("recovery");
+  });
+
+  it("removes the request it pops", () => {
+    const queue = new SpawnQueue();
+    queue.enqueue(request("only", Priority.HARVEST, ["move", "carry"]));
+
+    expect(queue.popNextAffordable("1,1", 1000, 1000)?.id).toBe("only");
+    expect(queue.popNextAffordable("1,1", 1000, 1000)).toBeUndefined();
+    expect(queue.getForColony("1,1")).toEqual([]);
+  });
+
+  it("skips requests the colony has no energy for", () => {
+    const queue = new SpawnQueue();
+    queue.enqueue(request("expensive", Priority.HARVEST, ["work", "work", "carry", "move"]));
+
+    expect(queue.popNextAffordable("1,1", 100, 1000)).toBeUndefined();
+    expect(queue.popNextAffordable("1,1", 300, 1000)?.id).toBe("expensive");
+  });
+
+  it("skips bodies that could never fit the colony's capacity", () => {
+    const queue = new SpawnQueue();
+    queue.enqueue(request("tooBig", Priority.EMERGENCY, ["work", "work", "work", "carry", "move"]));
+
+    expect(queue.popNextAffordable("1,1", 1000, 300)).toBeUndefined();
+  });
+
+  it("ignores requests belonging to another colony", () => {
+    const queue = new SpawnQueue();
+    queue.enqueue({ id: "other", colony: "9,9", role: "hauler", priority: Priority.EMERGENCY, body: ["move"] });
+
+    expect(queue.popNextAffordable("1,1", 1000, 1000)).toBeUndefined();
+    expect(queue.getForColony("9,9").map((req) => req.id)).toEqual(["other"]);
+  });
+
+  it("prefers the cheapest body while in emergency mode", () => {
+    const queue = new SpawnQueue();
+    queue.enqueue(request("big", Priority.HAUL_SPAWN, ["carry", "carry", "move", "move"]));
+    queue.enqueue(request("small", Priority.HAUL_SPAWN, ["move", "carry"]));
+
+    expect(queue.popNextAffordable("1,1", 1000, 1000, true)?.id).toBe("small");
+  });
+
+  it("spends the energy bank when not in emergency mode", () => {
+    const queue = new SpawnQueue();
+    queue.enqueue(request("small", Priority.HAUL_SPAWN, ["move", "carry"]));
+    queue.enqueue(request("big", Priority.HAUL_SPAWN, ["carry", "carry", "move", "move"]));
+
+    expect(queue.popNextAffordable("1,1", 1000, 1000)?.id).toBe("big");
+  });
+
+  it("sorts a colony's requests by priority", () => {
+    const queue = new SpawnQueue();
+    queue.enqueue(request("low", Priority.UPGRADE, ["move"]));
+    queue.enqueue(request("high", Priority.SURVIVAL, ["move"]));
+
+    expect(queue.getForColony("1,1").map((req) => req.id)).toEqual(["high", "low"]);
+  });
+});

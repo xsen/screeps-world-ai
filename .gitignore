@@ -1,0 +1,19 @@
+# Dependencies
+node_modules/
+
+# Build output & sourcemaps
+dist/
+
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# Local AI / agent specs & scratch
+.agent/
+
+# Logs & OS files
+*.log
+.DS_Store
+.idea/
+.vscode/
