@@ -9,10 +9,12 @@ import {
 } from "./control/CommandProcessor.ts";
 import { applyOperationsToColony, getOperationSummaries } from "./control/OperationManager.ts";
 import { planColony } from "./colony/ColonyPlanner.ts";
+import { planExpansionOperations, runExpansionCreeps } from "./colony/ExpansionManager.ts";
 import { processLinks } from "./colony/LinkController.ts";
 import { SpawnQueue, processColonySpawns } from "./colony/SpawnManager.ts";
 import { scanRoomPerimeter } from "./defense/PerimeterAnalyzer.ts";
 import { TowerController } from "./defense/TowerController.ts";
+import { processSellEnergyOperations } from "./market/EnergyMarket.ts";
 import { cleanDeadMoveProgress } from "./movement/MoveHelper.ts";
 import { TaskQueue } from "./tasks/TaskQueue.ts";
 import { collectBotStats } from "./telemetry/StatsCollector.ts";
@@ -199,16 +201,22 @@ export function loop(): void {
     taskQueue.cleanup(aliveCreeps, Game.time);
     cleanDeadMoveProgress(aliveCreeps);
 
-    const operations = Object.values(Memory.operations ?? {});
-    const tickIntels: TickRoomIntel[] = [];
+    const allRooms = Object.values(Game.rooms);
+    const operationsMap = Memory.operations ?? {};
+    const busyTerminals = processSellEnergyOperations(operationsMap, allRooms, Game.time);
 
-    for (const room of Object.values(Game.rooms)) {
+    const operations = Object.values(operationsMap);
+    const tickIntels: TickRoomIntel[] = [];
+    const intelMap = new Map<string, TickRoomIntel>();
+
+    for (const room of allRooms) {
       if (!room.controller?.my) {
         continue;
       }
 
       const intel = roomIntel.get(room);
       tickIntels.push(intel);
+      intelMap.set(room.name, intel);
 
       const directives = applyOperationsToColony(
         operations,
@@ -219,10 +227,17 @@ export function loop(): void {
       );
 
       planColony(intel, taskQueue, spawnQueue, Game.time, directives);
+    }
+
+    planExpansionOperations(operationsMap, allRooms, spawnQueue, Game.time, intelMap, busyTerminals);
+
+    for (const intel of tickIntels) {
       processColonySpawns(intel, spawnQueue);
       processLinks(intel);
       TowerController.run(intel);
     }
+
+    runExpansionCreeps(Object.values(Game.creeps), operationsMap);
 
     latestIntels = tickIntels;
     kernel.runPeriodic(Game.time, Game.cpu.bucket);

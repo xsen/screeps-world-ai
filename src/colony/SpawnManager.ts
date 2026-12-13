@@ -15,6 +15,9 @@ const NON_REFILL_ROLES = new Set(["miner", "upgrader", "wallbuilder", "defender"
  */
 export function hasSpawnRefillCreep(creeps: readonly Creep[]): boolean {
   return creeps.some((creep) => {
+    if (creep.memory.targetRoom !== undefined) {
+      return false;
+    }
     if ((creep.store.getCapacity(RESOURCE_ENERGY) ?? 0) === 0) {
       return false;
     }
@@ -188,6 +191,7 @@ export function processColonySpawns(intel: TickRoomIntel, queue: SpawnQueue): st
       colony: intel.room.name,
       role: request.role,
       taskId: request.initialTaskId,
+      ...request.memory,
     };
     telemetry.log("info", "spawn", intel.room.name, `spawning ${name} role=${request.role} cost=${cost}`);
     spawned.push(name);

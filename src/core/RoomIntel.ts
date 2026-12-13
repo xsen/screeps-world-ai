@@ -49,6 +49,24 @@ export interface StaticRoomCache {
   mineralId?: Id<Mineral>;
   controllerId?: Id<StructureController>;
   exits: RoomPosition[];
+  /** Whether the room had a spawn when the cache was built (distances anchor on it). */
+  hasSpawn?: boolean;
+}
+
+/**
+ * Decides whether a room's static cache must be rebuilt.
+ *
+ * Pure and structurally typed so it can be unit-tested with plain objects: a
+ * missing cache always needs building, and a cache built before the colony's
+ * first spawn exists is stale because source distances and work spots were
+ * anchored on `room.storage` or the room centre instead of the spawn.
+ */
+export function shouldInvalidateStaticCache(
+  cached: { hasSpawn?: boolean } | undefined,
+  structures: readonly { structureType: string }[],
+): boolean {
+  if (!cached) return true;
+  return !cached.hasSpawn && structures.some((s) => s.structureType === STRUCTURE_SPAWN);
 }
 
 /** Everything a room needs to be reasoned about during one tick. */
@@ -115,7 +133,7 @@ export class RoomIntelManager {
     const hostiles = room.find(FIND_HOSTILE_CREEPS);
     const structures = room.find(FIND_STRUCTURES);
 
-    if (!this.staticCaches.has(room.name)) {
+    if (shouldInvalidateStaticCache(this.staticCaches.get(room.name), structures)) {
       this.staticCaches.set(room.name, this.buildStaticCache(room, structures));
     }
     const constructionSites = room.find(FIND_CONSTRUCTION_SITES);
@@ -220,7 +238,7 @@ export class RoomIntelManager {
     };
   }
 
-  /** Gathers static ids and one-time source distances/spots per script load. */
+  /** Gathers static ids and source distances/spots; rebuilt when a first spawn lands. */
   private buildStaticCache(room: Room, structures: readonly Structure[]): StaticRoomCache {
     const minerals = room.find(FIND_MINERALS);
     const sources = room.find(FIND_SOURCES);
@@ -265,6 +283,7 @@ export class RoomIntelManager {
       mineralId: minerals[0]?.id,
       controllerId: room.controller?.id,
       exits: room.find(FIND_EXIT),
+      hasSpawn: spawn !== undefined,
     };
   }
 }

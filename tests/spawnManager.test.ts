@@ -1,8 +1,11 @@
 import {
+  buildClaimerBody,
+  buildCourierBody,
   buildDefenderBody,
   buildEmergencyBody,
   buildHaulerBody,
   buildMinerBody,
+  buildPioneerBody,
   buildRcl8MaintainerBody,
   buildUpgraderBody,
   buildWallBuilderBody,
@@ -22,6 +25,9 @@ const BODY_BUILDERS = {
   rcl8Maintainer: buildRcl8MaintainerBody,
   wallbuilder: buildWallBuilderBody,
   defender: buildDefenderBody,
+  claimer: buildClaimerBody,
+  pioneer: buildPioneerBody,
+  courier: buildCourierBody,
   emergency: buildEmergencyBody,
 } as const;
 
@@ -96,6 +102,51 @@ describe("BodyBuilder", () => {
 
   it("caps a huge budget at 50 parts", () => {
     expect(buildWallBuilderBody(100_000).length).toBe(50);
+  });
+
+  it("refuses a claimer below the 600 energy CLAIM part plus one move", () => {
+    expect(buildClaimerBody(649)).toEqual([]);
+    expect(buildClaimerBody(0)).toEqual([]);
+  });
+
+  it("builds the cheapest claimer as 1 CLAIM + 1 MOVE at 650 energy", () => {
+    expect(buildClaimerBody(650)).toEqual(["claim", "move"]);
+    expect(calcBodyCost(buildClaimerBody(650))).toBe(650);
+  });
+
+  it("caps claimer MOVE parts at 5 from 850 upward", () => {
+    for (const budget of [850, 1500, 100_000]) {
+      const body = buildClaimerBody(budget);
+
+      expect(body.filter((p) => p === "claim").length, `claimer @ ${budget}`).toBe(1);
+      expect(body.filter((p) => p === "move").length, `claimer @ ${budget}`).toBe(5);
+    }
+  });
+
+  it("scales the pioneer 1:1:2 offroad unit up to the 50 part cap", () => {
+    expect(buildPioneerBody(199)).toEqual([]);
+    expect(buildPioneerBody(200)).toEqual(["work", "carry", "move"]);
+    expect(buildPioneerBody(250)).toEqual(["work", "carry", "move", "move"]);
+    expect(buildPioneerBody(500)).toEqual([
+      "work", "carry", "move", "move",
+      "work", "carry", "move", "move",
+    ]);
+
+    const large = buildPioneerBody(100_000);
+
+    expect(large.length).toBe(48);
+    expect(large.filter((p) => p === "work").length).toBe(12);
+    expect(large.filter((p) => p === "carry").length).toBe(12);
+    expect(large.filter((p) => p === "move").length).toBe(24);
+    expect(calcBodyCost(large)).toBeLessThanOrEqual(100_000);
+  });
+
+  it("keeps the courier at a 1:1 CARRY:MOVE ratio for cross-room travel", () => {
+    const courier = buildCourierBody(600);
+
+    expect(courier).toEqual(buildHaulerBody(600, false));
+    expect(courier.filter((p) => p === "carry").length).toBe(6);
+    expect(courier.filter((p) => p === "move").length).toBe(6);
   });
 });
 

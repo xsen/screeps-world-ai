@@ -9,7 +9,7 @@ globalScope["OK"] = 0;
 globalScope["Game"] = { time: 1234 };
 
 import { applyBorderCosts } from "../src/defense/ActiveDefender.ts";
-import { TowerController, selectInvaderTarget } from "../src/defense/TowerController.ts";
+import { TowerController, selectCriticalRepairTarget, selectInvaderTarget } from "../src/defense/TowerController.ts";
 import { packPos } from "../src/defense/PerimeterAnalyzer.ts";
 import type { TickRoomIntel } from "../src/core/RoomIntel.ts";
 import type { TowerPolicy } from "../src/types/defense.ts";
@@ -62,6 +62,10 @@ function fakeTower(id: string, energy: number, log: string[], result = 0) {
       log.push(`${id}->${(target as unknown as InvaderLike).id}`);
       return result;
     },
+    repair: (target: { id: string }) => {
+      log.push(`${id}:repair->${target.id}`);
+      return result;
+    },
   };
 }
 
@@ -72,6 +76,7 @@ function fakeIntel(parts: {
   playerHostiles?: InvaderLike[];
   creepsByRole?: Record<string, unknown[]>;
   towerPolicy?: Partial<TowerPolicy>;
+  structures?: Array<{ id: string; hits: number; hitsMax: number; structureType: string }>;
 }): TickRoomIntel {
   const memory: Record<string, unknown> = {};
   if (parts.towerPolicy) {
@@ -85,6 +90,7 @@ function fakeIntel(parts: {
     playerHostiles: parts.playerHostiles ?? [],
     creepsByRole: parts.creepsByRole ?? {},
     injuredAllies: [],
+    structures: parts.structures ?? [],
   } as unknown as TickRoomIntel;
 }
 
@@ -168,6 +174,39 @@ describe("applyBorderCosts", () => {
   });
 });
 
+describe("selectCriticalRepairTarget", () => {
+  /** Structurally compatible with the `selectCriticalRepairTarget` constraint. */
+  type StructureLike = { id: string; structureType: string; hits: number; hitsMax: number };
+
+  it("picks the critical road or container with the lowest hit ratio", () => {
+    const structures: StructureLike[] = [
+      { id: "wall", structureType: "wall", hits: 10, hitsMax: 1_000 },
+      { id: "rampart", structureType: "rampart", hits: 10, hitsMax: 1_000 },
+      { id: "healthy-road", structureType: "road", hits: 400, hitsMax: 1_000 },
+      { id: "worn-road", structureType: "road", hits: 200, hitsMax: 1_000 },
+      { id: "critical-container", structureType: "container", hits: 90, hitsMax: 400 },
+      { id: "critical-road", structureType: "road", hits: 50, hitsMax: 1_000 },
+    ];
+
+    expect(selectCriticalRepairTarget(structures)?.id).toBe("critical-road");
+  });
+
+  it("ignores walls, ramparts, and structures at or above 25% hits", () => {
+    const structures: StructureLike[] = [
+      { id: "wall", structureType: "wall", hits: 1, hitsMax: 1_000 },
+      { id: "rampart", structureType: "rampart", hits: 1, hitsMax: 1_000 },
+      { id: "healthy-road", structureType: "road", hits: 250, hitsMax: 1_000 },
+      { id: "edge-container", structureType: "container", hits: 100, hitsMax: 400 },
+    ];
+
+    expect(selectCriticalRepairTarget(structures)).toBeUndefined();
+  });
+
+  it("returns undefined when there is nothing to protect", () => {
+    expect(selectCriticalRepairTarget([])).toBeUndefined();
+  });
+});
+
 describe("TowerController", () => {
   it("focus-fires every funded tower at the healer invader", () => {
     const log: string[] = [];
@@ -240,5 +279,30 @@ describe("TowerController", () => {
 
     expect(shots).toBe(1);
     expect(log).toEqual(["t1->npc-healer", "t3->npc-healer"]);
+  });
+
+  it("fires a single emergency tower repair shot only when >= 700 energy and no threats exist", () => {
+    const log: string[] = [];
+    const road = { id: "road-crit", structureType: "road", hits: 800, hitsMax: 5000 };
+
+    // First tower under 700 is skipped; only one funded tower fires (t2, not t3).
+    TowerController.run(
+      fakeIntel({
+        towers: [fakeTower("t1", 600, log), fakeTower("t2", 800, log), fakeTower("t3", 1000, log)],
+        structures: [road],
+      }),
+    );
+    expect(log).toEqual(["t2:repair->road-crit"]);
+
+    // Invaders take strict precedence over emergency repair.
+    log.length = 0;
+    TowerController.run(
+      fakeIntel({
+        towers: [fakeTower("t2", 800, log)],
+        invaders: [invader("npc", 300, 1, 0, 5)],
+        structures: [road],
+      }),
+    );
+    expect(log).toEqual(["t2->npc"]);
   });
 });

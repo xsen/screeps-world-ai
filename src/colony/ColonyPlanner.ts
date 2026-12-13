@@ -32,8 +32,10 @@ import { getRoomCostMatrix } from "../movement/CostMatrixCache.ts";
 const REPAIR_RATIO = 0.8;
 /** Road repair threshold: roads decay continuously and tolerate slight wear. */
 const ROAD_REPAIR_RATIO = 0.75;
+/** Below this fraction of hitsMax a structure is collapsing and outranks everything else. */
+const CRITICAL_REPAIR_RATIO = 0.35;
 /** Maximum non-fort repair tasks queued simultaneously per room. */
-const MAX_REPAIR_TASKS = 5;
+const MAX_REPAIR_TASKS = 8;
 /** Storage reserve kept for spawns/towers before upgrading/fortifying draws from storage. */
 const STORAGE_UPGRADE_RESERVE = STORAGE_RESERVE;
 /** Ticks before death to pre-spawn a hauler so spawn-filling never stalls. */
@@ -63,6 +65,8 @@ export interface HaulerPlanInput {
   hasStorage: boolean;
   hasStorageLink: boolean;
   hasDroppedOrContainers: boolean;
+  /** A `sell_energy` operation is running for this room. */
+  hasActiveSellEnergy?: boolean;
   haulers: readonly { ticksToLive?: number; spawning?: boolean }[];
   energyCapacity: number;
 }
@@ -143,6 +147,12 @@ export function computeHaulerPlan(input: HaulerPlanInput): {
     }
   } else if (input.hasDroppedOrContainers || input.unlinkedSourceDists.length > 0) {
     desired = Math.min(2, Math.max(1, input.unlinkedSourceDists.length));
+  }
+
+  // A sell operation needs a hauler pair: one keeps the terminal's staging
+  // buffer full while deals are open, the other drains the storage backlog.
+  if (input.hasStorage && input.hasActiveSellEnergy) {
+    desired = Math.min(4, Math.max(2, desired));
   }
 
   const healthyCount = input.haulers.filter(
@@ -227,8 +237,12 @@ function energyAvailable(intel: TickRoomIntel): number {
   return used;
 }
 
-/** Counts damaged non-wall structures sorted by urgency (containers > roads > others). */
-function selectDamagedStructures(
+/**
+ * Picks non-fort structures that need repair, ordered so collapsing structures come
+ * first, then roads (they decay to zero while containers are slowly topped up),
+ * then containers, then everything else; within a tier the weakest ratio wins.
+ */
+export function selectDamagedStructures(
   structures: readonly Structure[],
   activeRepairTargetIds: ReadonlySet<string>,
 ): Structure[] {
@@ -243,9 +257,16 @@ function selectDamagedStructures(
     if (isActive ? s.hits >= s.hitsMax : s.hits >= s.hitsMax * baseThreshold) {
       continue;
     }
+    const ratio = s.hits / Math.max(1, s.hitsMax);
     const tier =
-      s.structureType === STRUCTURE_CONTAINER ? 0 : s.structureType === STRUCTURE_ROAD ? 1 : 2;
-    candidates.push({ structure: s, tier, ratio: s.hits / Math.max(1, s.hitsMax) });
+      s.hits < s.hitsMax * CRITICAL_REPAIR_RATIO
+        ? 0
+        : s.structureType === STRUCTURE_ROAD
+          ? 1
+          : s.structureType === STRUCTURE_CONTAINER
+            ? 2
+            : 3;
+    candidates.push({ structure: s, tier, ratio });
   }
 
   candidates.sort((a, b) => a.tier - b.tier || a.ratio - b.ratio);
@@ -329,7 +350,22 @@ function queueTasks(
     }
   }
 
-  if (intel.droppedEnergy.some((resource) => resource.amount >= MIN_DROPPED_AMOUNT)) {
+  const hasHaulers = (intel.creepsByRole["hauler"]?.length ?? 0) > 0;
+  const storage = intel.room.storage;
+  const storageHasSpace = !storage?.my || storage.store.getFreeCapacity(RESOURCE_ENERGY) > 0;
+  let bankDeficit = 0;
+  for (const spawner of [...intel.spawns, ...intel.extensions]) {
+    bankDeficit += spawner.store.getFreeCapacity(RESOURCE_ENERGY);
+  }
+  const hasPickupSink =
+    (storage?.my && storageHasSpace) ||
+    bankDeficit > 0 ||
+    intel.towers.some((tower) => tower.store.getFreeCapacity(RESOURCE_ENERGY) > 0);
+
+  if (
+    hasPickupSink &&
+    intel.droppedEnergy.some((resource) => resource.amount >= MIN_DROPPED_AMOUNT)
+  ) {
     upsertStable(
       queue,
       {
@@ -337,17 +373,16 @@ function queueTasks(
         type: "pickup",
         scope: "colony",
         room: roomName,
-        priority: Priority.SURVIVAL,
+        priority: Priority.HAUL_STORAGE + 2,
         requiredCap: { carry: 1 },
+        preferredRole: "hauler",
+        strictRole: hasHaulers,
         createdAt: tick,
       },
       validColonyIds,
     );
   }
 
-  const hasHaulers = (intel.creepsByRole["hauler"]?.length ?? 0) > 0;
-  const storage = intel.room.storage;
-  const storageHasSpace = !storage?.my || storage.store.getFreeCapacity(RESOURCE_ENERGY) > 0;
   const controllerPos = intel.room.controller?.pos;
   for (const container of intel.containers) {
     if (storage?.my && !storageHasSpace) {
@@ -408,10 +443,100 @@ function queueTasks(
     );
   }
 
-  let bankDeficit = 0;
-  for (const spawner of [...intel.spawns, ...intel.extensions]) {
-    bankDeficit += spawner.store.getFreeCapacity(RESOURCE_ENERGY);
+  // Sell operation: stage energy in the terminal so EnergyMarket can deal it.
+  // The haul is storage → terminal, and `minSourceEnergy` keeps the room's
+  // sell reserve in place so the operation never drains the room below it.
+  const sellDirective = directives?.sellEnergy;
+  const terminal = intel.room.terminal;
+  if (sellDirective && terminal?.my && storage?.my) {
+    // Only energy above the operation's reserve may leave the storage, and the
+    // terminal never needs more than its own target buffer (capped by the
+    // reserve, since that is all the room is allowed to part with).
+    const reserveEnergy = sellDirective.reserveEnergy;
+    const storageEnergy = storage.store[RESOURCE_ENERGY] ?? 0;
+    const terminalEnergy = terminal.store[RESOURCE_ENERGY] ?? 0;
+    const terminalFree = terminal.store.getFreeCapacity(RESOURCE_ENERGY);
+    // Never stage more than the terminal target buffer, and never more than the
+    // spend that is still outstanding for this room.
+    const targetBuffer = Math.min(sellDirective.terminalTargetEnergy, sellDirective.remainingSpend);
+    const storageExcess = storageEnergy - reserveEnergy;
+    const terminalHasRoom = terminalFree > 0 && terminalEnergy < targetBuffer;
+
+    if (storageExcess > 0 && terminalHasRoom) {
+      // A small remaining tail is worth finishing: lift it above build work so
+      // the deal can close instead of leaving the storage parked at BUILD priority.
+      const terminalPriority =
+        sellDirective.remainingSpend <= 30_000 ? Priority.HAUL_STORAGE + 1 : Priority.BUILD;
+
+      upsertStable(
+        queue,
+        {
+          id: `${roomName}:haul:terminal:${terminal.id}:0`,
+          type: "haul",
+          scope: "colony",
+          room: roomName,
+          priority: terminalPriority,
+          requiredCap: { carry: 1 },
+          preferredRole: "hauler",
+          strictRole: hasHaulers,
+          targetId: storage.id,
+          secondaryTargetId: terminal.id,
+          opId: sellDirective.opId,
+          meta: { minSourceEnergy: reserveEnergy },
+          createdAt: tick,
+        },
+        validColonyIds,
+      );
+
+      // A second hauler only pays for itself while a large backlog remains.
+      if (storageExcess > 50_000 && terminalFree > 20_000) {
+        upsertStable(
+          queue,
+          {
+            id: `${roomName}:haul:terminal:${terminal.id}:1`,
+            type: "haul",
+            scope: "colony",
+            room: roomName,
+            priority: terminalPriority - 1,
+            requiredCap: { carry: 1 },
+            preferredRole: "hauler",
+            strictRole: hasHaulers,
+            targetId: storage.id,
+            secondaryTargetId: terminal.id,
+            opId: sellDirective.opId,
+            meta: { minSourceEnergy: reserveEnergy },
+            createdAt: tick,
+          },
+          validColonyIds,
+        );
+      }
+    }
+  } else if (
+    directives?.drainTerminal &&
+    terminal?.my &&
+    storage?.my &&
+    storageHasSpace &&
+    terminal.store[RESOURCE_ENERGY] > 0
+  ) {
+    upsertStable(
+      queue,
+      {
+        id: `${roomName}:haul:drain:${terminal.id}`,
+        type: "haul",
+        scope: "colony",
+        room: roomName,
+        priority: Priority.HAUL_STORAGE,
+        requiredCap: { carry: 1 },
+        preferredRole: "hauler",
+        strictRole: hasHaulers,
+        targetId: terminal.id,
+        secondaryTargetId: storage.id,
+        createdAt: tick,
+      },
+      validColonyIds,
+    );
   }
+
   if (bankDeficit > 0) {
     upsertStable(
       queue,
@@ -838,6 +963,12 @@ function queueSpawns(
   const totalBuildProgress = mySites.reduce((sum, s) => sum + (s.progressTotal - s.progress), 0);
   const storageEnergy = intel.room.storage?.my ? intel.room.storage.store[RESOURCE_ENERGY] : 0;
   const hasStorage = Boolean(intel.room.storage?.my);
+  // Mass repair work (many damaged targets) deserves a full-body crew, as long as
+  // the storage can feed them without starving spawns and towers.
+  const repairWorkers =
+    damagedCount >= MAX_REPAIR_TASKS && (!hasStorage || storageEnergy >= STORAGE_UPGRADE_RESERVE)
+      ? 2
+      : 1;
   const desiredWorkers =
     mySites.length > 0
       ? totalBuildProgress > 20_000
@@ -846,9 +977,11 @@ function queueSpawns(
           : hasStorage
             ? 2
             : 3
-        : 1
+        : !hasStorage && totalBuildProgress > 3_000
+          ? 2
+          : 1
       : damagedCount > 0
-        ? 1
+        ? repairWorkers
         : 0;
 
   const autoDefenders =
@@ -865,7 +998,7 @@ function queueSpawns(
       role: "worker",
       desired: desiredWorkers,
       body: buildWorkerBody(
-        totalBuildProgress <= 20_000 && capacity > 500
+        totalBuildProgress <= 20_000 && damagedCount < 5 && capacity > 500
           ? Math.max(300, Math.floor(capacity * 0.6))
           : capacity,
       ),
@@ -1027,6 +1160,17 @@ export function planColony(
     }
   }
 
+  // Only count a sell as active while meaningful spend remains outstanding, so
+  // the hauler crew is not inflated on an empty room but a small tail still
+  // keeps a second hauler around to close the deal.
+  const sellDirective = directives?.sellEnergy;
+  const hasActiveSellEnergy =
+    sellDirective !== undefined &&
+    sellDirective.remainingSpend > 2_000 &&
+    Boolean(storage?.my) &&
+    Boolean(intel.room.terminal?.my) &&
+    (storage?.store[RESOURCE_ENERGY] ?? 0) > sellDirective.reserveEnergy;
+
   const haulerPlan = computeHaulerPlan({
     unlinkedSourceDists,
     hasStorage: Boolean(storage?.my),
@@ -1034,6 +1178,7 @@ export function planColony(
     hasDroppedOrContainers:
       intel.droppedEnergy.some((resource) => resource.amount >= MIN_DROPPED_AMOUNT) ||
       intel.containers.length > 0,
+    hasActiveSellEnergy,
     haulers: intel.creepsByRole["hauler"] ?? [],
     energyCapacity: capacity,
   });
@@ -1104,7 +1249,7 @@ export function planColony(
     | undefined;
 
   for (const creep of intel.myCreeps) {
-    if (creep.spawning) {
+    if (creep.spawning || creep.memory.targetRoom !== undefined) {
       continue;
     }
 

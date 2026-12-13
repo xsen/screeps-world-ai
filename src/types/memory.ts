@@ -24,6 +24,16 @@ declare global {
     taskAssignedAt?: number;
     /** Cached task working state (e.g. "harvesting" | "delivering"). */
     working?: boolean;
+    /** Cross-room mission target room (used by claimer, pioneer, courier). */
+    targetRoom?: string;
+    /** Donor colony room for cross-room expeditions. */
+    donorRoom?: string;
+    /** Optional ordered room waypoints (supports safe detours and portal routing). */
+    waypoints?: string[];
+    /** Current index in `waypoints` during multi-hop travel. */
+    waypointIdx?: number;
+    /** Operation id that spawned this expedition creep. */
+    expandOpId?: string;
   }
 
   interface Memory {

@@ -13,6 +13,13 @@ import type { PackedPos, TaskDescriptor, TaskTickResult } from "../../types/task
 /** Hits below which a non-fort structure is worth repairing. */
 const REPAIR_RATIO = 0.8;
 
+/**
+ * Storage reserve for repair tasks on vital structures (roads and containers):
+ * a broken road or container stalls the whole haul network, so those repairs may
+ * drain the storage far below the default reserve.
+ */
+const VITAL_REPAIR_STORAGE_RESERVE = 1_000;
+
 /** Resolves a stored structure id, or `undefined` when the object is gone. */
 function resolveStructure(id?: string): Structure | undefined {
   if (!id) return undefined;
@@ -171,25 +178,51 @@ function executeHaul(creep: Creep, task: TaskDescriptor, intel: TickRoomIntel): 
     return "completed";
   }
 
-  const explicitTarget = resolveStructure(task.targetId) as StructureContainer | StructureLink | undefined;
+  const explicitTarget = resolveStructure(task.targetId) as
+    | StructureContainer
+    | StructureLink
+    | StructureStorage
+    | StructureTerminal
+    | undefined;
+  // A storage source carries a reserve floor: `minSourceEnergy` is the combined
+  // storage + terminal energy the sell operation keeps in the room, so only the
+  // energy above it may be lifted out.
+  const sourceIsStorage = explicitTarget?.structureType === STRUCTURE_STORAGE;
+  const minSourceEnergy = Number(task.meta?.minSourceEnergy ?? 0);
+  const available =
+    explicitTarget === undefined
+      ? 0
+      : Math.max(0, (explicitTarget.store[RESOURCE_ENERGY] ?? 0) - (sourceIsStorage ? minSourceEnergy : 0));
   const minExplicitAmount =
-    explicitTarget?.structureType === STRUCTURE_LINK ? 1 : MIN_DROPPED_AMOUNT;
+    explicitTarget?.structureType === STRUCTURE_LINK ||
+    explicitTarget?.structureType === STRUCTURE_TERMINAL ||
+    sourceIsStorage
+      ? 1
+      : MIN_DROPPED_AMOUNT;
   const controllerPos = intel.room.controller?.pos;
   const source =
-    explicitTarget && "store" in explicitTarget && explicitTarget.store[RESOURCE_ENERGY] >= minExplicitAmount
+    explicitTarget && "store" in explicitTarget && available >= minExplicitAmount
       ? explicitTarget
-      : nearestObject(
-          creep.pos,
-          intel.containers.filter(
-            (c) =>
-              c.store[RESOURCE_ENERGY] >= MIN_DROPPED_AMOUNT &&
-              (!controllerPos || !c.pos.inRangeTo(controllerPos, 2)),
-          ),
-        );
+      : // A storage task that has reached its reserve is done: falling back to
+        // containers would drain energy the operation is preserving in the room.
+        sourceIsStorage
+        ? undefined
+        : nearestObject(
+            creep.pos,
+            intel.containers.filter(
+              (c) =>
+                c.store[RESOURCE_ENERGY] >= MIN_DROPPED_AMOUNT &&
+                (!controllerPos || !c.pos.inRangeTo(controllerPos, 2)),
+            ),
+          );
 
   if (!source) return "completed";
 
   if (creep.pos.isNearTo(source.pos)) {
+    if (sourceIsStorage) {
+      const amount = Math.min(creep.store.getFreeCapacity(RESOURCE_ENERGY), available);
+      return creep.withdraw(source, RESOURCE_ENERGY, amount) === OK ? "executing" : "aborted";
+    }
     return creep.withdraw(source, RESOURCE_ENERGY) === OK ? "executing" : "aborted";
   }
   moveCreep(creep, source.pos, { range: 1 });
@@ -218,18 +251,26 @@ function executeBuild(creep: Creep, intel: TickRoomIntel, task: TaskDescriptor):
 
 /** Repairs a normal structure until its hits reach hitsMax (or target disappears). */
 function executeRepair(creep: Creep, intel: TickRoomIntel, task: TaskDescriptor): TaskTickResult {
-  const target =
-    resolveStructure(task.targetId) ??
-    intel.structures.find(
-      (s) =>
-        s.hits < s.hitsMax * REPAIR_RATIO &&
-        s.structureType !== STRUCTURE_WALL &&
-        s.structureType !== STRUCTURE_RAMPART,
-    );
+  const target = task.targetId
+    ? resolveStructure(task.targetId)
+    : intel.structures.find((s) => {
+        if (s.structureType === STRUCTURE_WALL || s.structureType === STRUCTURE_RAMPART) {
+          return false;
+        }
+        const ratio = s.structureType === STRUCTURE_ROAD ? 0.75 : REPAIR_RATIO;
+        return s.hits < s.hitsMax * ratio;
+      });
 
   if (!target || target.hits >= target.hitsMax) return "completed";
 
-  if (!ensureWorkingEnergy(creep, intel, { storageReserve: STORAGE_RESERVE })) {
+  const isVital =
+    target.structureType === STRUCTURE_ROAD || target.structureType === STRUCTURE_CONTAINER;
+
+  if (
+    !ensureWorkingEnergy(creep, intel, {
+      storageReserve: isVital ? VITAL_REPAIR_STORAGE_RESERVE : STORAGE_RESERVE,
+    })
+  ) {
     return "executing";
   }
 
@@ -315,20 +356,41 @@ function executeUpgrade(creep: Creep, intel: TickRoomIntel): TaskTickResult {
   return "aborted";
 }
 
-/** Picks up dropped energy until full or pile is gone. */
+/**
+ * Picks up dropped energy, then delivers the load to storage (or the nearest
+ * spawn/extension/tower). Stays `executing` after a pickup so the creep gets
+ * dispatched again to deliver what it collected instead of dropping the task.
+ */
 function executePickup(creep: Creep, intel: TickRoomIntel): TaskTickResult {
-  if (creep.store.getFreeCapacity(RESOURCE_ENERGY) === 0) {
-    return "completed";
+  if (creep.store.getFreeCapacity(RESOURCE_ENERGY) > 0) {
+    const dropped = intel.droppedEnergy.filter((r) => r.amount >= MIN_DROPPED_AMOUNT);
+    const resource = nearestObject(creep.pos, dropped);
+    if (resource) {
+      if (creep.pos.isNearTo(resource.pos)) {
+        return creep.pickup(resource) === OK ? "executing" : "aborted";
+      }
+      moveCreep(creep, resource.pos, { range: 1 });
+      return "executing";
+    }
   }
 
-  const dropped = intel.droppedEnergy.filter((r) => r.amount >= MIN_DROPPED_AMOUNT);
-  const resource = nearestObject(creep.pos, dropped);
-  if (!resource) return "completed";
+  if (creep.store[RESOURCE_ENERGY] === 0) return "completed";
 
-  if (creep.pos.isNearTo(resource.pos)) {
-    return creep.pickup(resource) === OK ? "completed" : "aborted";
+  const dest =
+    intel.room.storage?.my && intel.room.storage.store.getFreeCapacity(RESOURCE_ENERGY) > 0
+      ? intel.room.storage
+      : nearestObject(
+          creep.pos,
+          [...intel.spawns, ...intel.extensions, ...intel.towers].filter(
+            (s) => s.store.getFreeCapacity(RESOURCE_ENERGY) > 0,
+          ),
+        );
+  if (!dest) return "completed";
+
+  if (creep.pos.isNearTo(dest.pos)) {
+    return creep.transfer(dest, RESOURCE_ENERGY) === OK ? "completed" : "aborted";
   }
-  moveCreep(creep, resource.pos, { range: 1 });
+  moveCreep(creep, dest.pos, { range: 1 });
   return "executing";
 }
 

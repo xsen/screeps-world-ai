@@ -1,0 +1,809 @@
+import { Priority } from "../constants/priorities.ts";
+import { buildClaimerBody, buildCourierBody, buildPioneerBody, calcBodyCost } from "./BodyBuilder.ts";
+import { estimateEnergyTxCost, maxDealAmountForBudget } from "../market/EnergyMarket.ts";
+import { moveCreep } from "../movement/MoveHelper.ts";
+import { roomIntel, type TickRoomIntel } from "../core/RoomIntel.ts";
+import { acquireEnergy, nearestObject } from "../tasks/executors/EnergySourceHelper.ts";
+import { telemetry } from "../telemetry/TelemetryLogger.ts";
+import type { SpawnQueue } from "./SpawnManager.ts";
+import type { OperationRecord } from "../types/operation.ts";
+
+/** A colony must be mature enough to spare creeps and energy for an expansion. */
+const MIN_DONOR_RCL = 6;
+/** Below this a donor cannot even afford a claimer body, so it is not a donor. */
+const MIN_DONOR_CAPACITY = 650;
+/** Storage energy that makes a donor "funded": couriers can shuttle real loads. */
+const FUNDED_STORAGE = 20_000;
+/** Target storage level an expansion is still trying to reach. */
+const TARGET_STORAGE_GOAL = 150_000;
+/** Donor storage must stay above this to spare energy for the new room. */
+const DONOR_STORAGE_RESERVE = 100_000;
+/** Energy staged per terminal bridge, before transaction cost is clamped in. */
+const BRIDGE_AMOUNT = 15_000;
+/** Donor terminal must hold this much before a bridge is worth firing. */
+const BRIDGE_TERMINAL_SOURCE = 25_000;
+/** Target terminal must be able to receive this much without overflowing. */
+const BRIDGE_TERMINAL_SPACE = 15_000;
+/** A pioneer upgrades instead of building when a downgrade is that close. */
+const DOWNGRADE_GUARD = 3_000;
+/** A target colony is self-sufficient once it can afford a real body. */
+const MIN_TARGET_CAPACITY = 800;
+
+/** Roles this module knows how to spawn, travel and run. */
+type ExpansionRole = "claimer" | "pioneer" | "courier";
+const EXPANSION_ROLES: readonly ExpansionRole[] = ["claimer", "pioneer", "courier"];
+
+/**
+ * A colony room that could donate claimers, pioneers and energy to a new room.
+ * Built from live room objects by `planExpansionOperations`, and exported so
+ * callers (and tests) can drive donor selection directly.
+ */
+export interface DonorRoomCandidate {
+  name: string;
+  rcl: number;
+  hasSpawn: boolean;
+  storageEnergy: number;
+  energyCapacity: number;
+}
+
+/** Whether a room is mature enough to donate creeps to an expansion. */
+function isEligibleDonor(candidate: DonorRoomCandidate, targetRoom: string): boolean {
+  return (
+    candidate.name !== targetRoom &&
+    candidate.hasSpawn &&
+    candidate.rcl >= MIN_DONOR_RCL &&
+    candidate.energyCapacity >= MIN_DONOR_CAPACITY
+  );
+}
+
+/**
+ * Picks the donor colony for an expansion.
+ *
+ * An explicit donor is honoured only when it is actually eligible, so a stale
+ * `params.donorRoom` cannot starve the operation forever. Otherwise a funded
+ * donor (storage at least `FUNDED_STORAGE`) is preferred, ranked by linear
+ * distance with ties broken towards the richer storage, which keeps the choice
+ * stable across ticks.
+ */
+export function pickDonorRoom(
+  targetRoom: string,
+  candidates: readonly DonorRoomCandidate[],
+  explicitDonor?: string,
+  calcDistance?: (a: string, b: string) => number,
+): string | undefined {
+  const distance =
+    calcDistance ?? ((a: string, b: string) => Game.map.getRoomLinearDistance(a, b));
+
+  if (explicitDonor !== undefined) {
+    const explicit = candidates.find((candidate) => candidate.name === explicitDonor);
+    if (explicit === undefined || !isEligibleDonor(explicit, targetRoom)) {
+      return undefined;
+    }
+    return explicit.name;
+  }
+
+  const eligible = candidates.filter((candidate) => isEligibleDonor(candidate, targetRoom));
+  if (eligible.length === 0) {
+    return undefined;
+  }
+
+  const funded = eligible.filter((candidate) => candidate.storageEnergy >= FUNDED_STORAGE);
+  const pool = funded.length > 0 ? funded : eligible;
+
+  let best = pool[0];
+  for (let i = 1; i < pool.length; i += 1) {
+    const candidate = pool[i];
+    const candidateDistance = distance(candidate.name, targetRoom);
+    const bestDistance = distance(best.name, targetRoom);
+    if (
+      candidateDistance < bestDistance ||
+      (candidateDistance === bestDistance && candidate.storageEnergy > best.storageEnergy)
+    ) {
+      best = candidate;
+    }
+  }
+  return best.name;
+}
+
+/** Live state of the target room plus the donor's bank, read by the caller. */
+export interface ExpansionNeedInput {
+  op: OperationRecord;
+  targetVisible: boolean;
+  targetOwned: boolean;
+  targetRcl: number;
+  targetSpawnsCount: number;
+  targetEnergyCapacity: number;
+  targetHasStorage: boolean;
+  targetStorageEnergy: number;
+  donorStorageEnergy: number;
+}
+
+/** How many creeps of each expansion role the operation wants right now. */
+export interface ExpansionNeeds {
+  completed: boolean;
+  desiredClaimers: number;
+  desiredPioneers: number;
+  desiredCouriers: number;
+}
+
+/**
+ * Turns operation params and room state into the staffing the expansion lacks.
+ *
+ * Claiming precedes settling, settling precedes building, so a neutral room only
+ * asks for a claimer plus its pioneer crew, and couriers only appear once the
+ * target has a storage worth filling and the donor has one worth draining.
+ */
+export function computeExpansionNeeds(input: ExpansionNeedInput): ExpansionNeeds {
+  const targetRclGoal = input.op.params.targetRcl ?? 8;
+
+  if (input.targetOwned && input.targetRcl >= targetRclGoal) {
+    return { completed: true, desiredClaimers: 0, desiredPioneers: 0, desiredCouriers: 0 };
+  }
+
+  const desiredClaimers = !input.targetOwned ? 1 : 0;
+
+  const needsPioneers =
+    !input.targetVisible ||
+    !input.targetOwned ||
+    input.targetSpawnsCount === 0 ||
+    input.targetEnergyCapacity < MIN_TARGET_CAPACITY;
+  const desiredPioneers = needsPioneers ? (input.op.params.pioneerCount ?? 2) : 0;
+
+  const needsCouriers =
+    input.targetOwned &&
+    input.targetHasStorage &&
+    input.targetStorageEnergy < TARGET_STORAGE_GOAL &&
+    input.donorStorageEnergy > DONOR_STORAGE_RESERVE;
+  const desiredCouriers = needsCouriers ? (input.op.params.courierCount ?? 1) : 0;
+
+  return { completed: false, desiredClaimers, desiredPioneers, desiredCouriers };
+}
+
+/**
+ * Next room to step towards, advancing past waypoints the creep already reached.
+ *
+ * `atDestination` is the caller's signal to stop travelling and start working,
+ * and `nextWaypointIdx` is written back to `creep.memory.waypointIdx` so portal
+ * detours do not have to be recomputed every tick.
+ */
+export function resolveNextHopRoom(
+  currentRoom: string,
+  targetRoom: string,
+  waypoints?: readonly string[],
+  waypointIdx?: number,
+): { nextRoom: string; nextWaypointIdx: number; atDestination: boolean } {
+  let idx = waypointIdx ?? 0;
+  if (waypoints !== undefined) {
+    while (idx < waypoints.length && currentRoom === waypoints[idx]) {
+      idx += 1;
+    }
+  }
+
+  if (waypoints !== undefined && idx < waypoints.length) {
+    return { nextRoom: waypoints[idx], nextWaypointIdx: idx, atDestination: false };
+  }
+  return { nextRoom: targetRoom, nextWaypointIdx: idx, atDestination: currentRoom === targetRoom };
+}
+
+/**
+ * Role of an expansion creep read off its name, e.g. `pioneer_E2S37_1234`.
+ *
+ * Only needed as a fallback: memory can be wiped by a global reset while the
+ * creep is still walking between rooms.
+ */
+export function inferRoleFromName(name: string): ExpansionRole | undefined {
+  for (const role of EXPANSION_ROLES) {
+    if (name.startsWith(`${role}_`)) {
+      return role;
+    }
+  }
+  return undefined;
+}
+
+/** Reads a room as a donor candidate: maturity, spawn presence and banks. */
+function donorCandidate(
+  room: Room,
+  spawns?: readonly StructureSpawn[],
+): DonorRoomCandidate {
+  const spawnList =
+    spawns ??
+    (room
+      .find(FIND_STRUCTURES)
+      .filter((structure): structure is StructureSpawn => structure.structureType === STRUCTURE_SPAWN));
+  return {
+    name: room.name,
+    rcl: room.controller?.level ?? 0,
+    hasSpawn: spawnList.some((structure) => structure.my),
+    storageEnergy: room.storage?.my ? (room.storage.store[RESOURCE_ENERGY] ?? 0) : 0,
+    energyCapacity: room.energyCapacityAvailable,
+  };
+}
+
+/** Own spawn count of a room, or `0` when the room is not visible. */
+function ownSpawnCount(room: Room | undefined, spawns?: readonly StructureSpawn[]): number {
+  if (room === undefined) {
+    return 0;
+  }
+  if (spawns !== undefined) {
+    return spawns.filter((s) => s.my).length;
+  }
+  return room.find(FIND_STRUCTURES).filter((s) => s.structureType === STRUCTURE_SPAWN && s.my).length;
+}
+
+/**
+ * Queues the creeps every active `expand_room` operation is short of.
+ *
+ * Requests are keyed by operation and role, so a request that cannot be paid for
+ * is replaced cleanly next tick instead of piling up. Creeps already walking or
+ * still spawning count towards the desired number, which keeps the operation at
+ * its intended crew size instead of growing it every tick.
+ */
+function clearExpansionRequests(spawnQueue: SpawnQueue, op: OperationRecord): void {
+  for (const role of EXPANSION_ROLES) {
+    spawnQueue.remove(`${op.room}:expand:${op.id}:${role}`);
+  }
+}
+
+export function planExpansionOperations(
+  operations: Record<string, OperationRecord>,
+  allRooms: readonly Room[],
+  spawnQueue: SpawnQueue,
+  tick: number,
+  intels?: ReadonlyMap<string, TickRoomIntel>,
+  busyTerminals?: Set<string>,
+): void {
+  const ownedRooms = allRooms.filter((room) => room.controller?.my);
+
+  for (const op of Object.values(operations)) {
+    if (op.type !== "expand_room") {
+      continue;
+    }
+    if (op.status !== "active") {
+      clearExpansionRequests(spawnQueue, op);
+      continue;
+    }
+
+    const candidates = ownedRooms.map((room) => donorCandidate(room, intels?.get(room.name)?.spawns));
+    const donorRoom = pickDonorRoom(op.room, candidates, op.params.donorRoom);
+    const target = Game.rooms[op.room];
+    const donor = ownedRooms.find((room) => room.name === donorRoom);
+
+    const needs = computeExpansionNeeds({
+      op,
+      targetVisible: target !== undefined,
+      targetOwned: Boolean(target?.controller?.my),
+      targetRcl: target?.controller?.level ?? 0,
+      targetSpawnsCount: ownSpawnCount(target, target ? intels?.get(target.name)?.spawns : undefined),
+      targetEnergyCapacity: target?.energyCapacityAvailable ?? 0,
+      targetHasStorage: Boolean(target?.storage?.my),
+      targetStorageEnergy: target?.storage?.my ? (target.storage.store[RESOURCE_ENERGY] ?? 0) : 0,
+      donorStorageEnergy: donor?.storage?.my ? (donor.storage.store[RESOURCE_ENERGY] ?? 0) : 0,
+    });
+
+    if (needs.completed) {
+      op.status = "completed";
+      op.updatedAt = tick;
+      clearExpansionRequests(spawnQueue, op);
+      telemetry.log(
+        "info",
+        "op",
+        op.room,
+        `expand_room done at rcl=${needsRcl(target)} goal=${op.params.targetRcl ?? 8}`,
+      );
+      continue;
+    }
+
+    if (donorRoom === undefined) {
+      clearExpansionRequests(spawnQueue, op);
+      continue;
+    }
+
+    const capacity = donor?.energyCapacityAvailable ?? 0;
+    const crew = countExpansionCrew(op);
+    const bodies: readonly ExpansionRole[] = ["claimer", "pioneer", "courier"];
+
+    for (const role of bodies) {
+      const desired =
+        role === "claimer"
+          ? needs.desiredClaimers
+          : role === "pioneer"
+            ? needs.desiredPioneers
+            : needs.desiredCouriers;
+      const reqId = `${op.room}:expand:${op.id}:${role}`;
+      const body =
+        role === "claimer"
+          ? buildClaimerBody(capacity)
+          : role === "pioneer"
+            ? buildPioneerBody(capacity)
+            : buildCourierBody(capacity);
+
+      if (crew[role] >= desired || body.length === 0 || calcBodyCost(body) > capacity) {
+        spawnQueue.remove(reqId);
+        continue;
+      }
+
+      spawnQueue.enqueue({
+        id: reqId,
+        colony: donorRoom,
+        role,
+        priority: role === "courier" ? Priority.REMOTE : Priority.BUILD - 5,
+        body,
+        memory: {
+          targetRoom: op.room,
+          donorRoom,
+          waypoints: op.params.waypoints,
+          waypointIdx: 0,
+          expandOpId: op.id,
+        },
+      });
+    }
+
+    bridgeTerminals(donor, target, op, busyTerminals);
+  }
+}
+
+/** RCL of a room, or `0` when it is not visible. */
+function needsRcl(room: Room | undefined): number {
+  return room?.controller?.level ?? 0;
+}
+
+/**
+ * Counts creeps already committed to an operation, including ones still spawning,
+ * so the crew size is measured against the whole expedition rather than only the
+ * creeps that have already landed.
+ */
+function countExpansionCrew(op: OperationRecord): Record<ExpansionRole, number> {
+  const counts: Record<ExpansionRole, number> = { claimer: 0, pioneer: 0, courier: 0 };
+
+  for (const creep of Object.values(Game.creeps ?? {})) {
+    // Only count creeps still committed to `op.room`; released creeps clear `targetRoom`.
+    if (creep.memory.targetRoom !== op.room) {
+      continue;
+    }
+    if (creep.memory.expandOpId !== undefined && creep.memory.expandOpId !== op.id) {
+      continue;
+    }
+    const role = creep.memory.role ?? inferRoleFromName(creep.name);
+    if (role === "claimer" || role === "pioneer" || role === "courier") {
+      counts[role] += 1;
+    }
+  }
+
+  return counts;
+}
+
+/** Clears mission binding so the creep can transition cleanly to local colony duties. */
+function releaseExpeditionCreep(creep: Creep): void {
+  creep.memory.targetRoom = undefined;
+  creep.memory.donorRoom = undefined;
+  creep.memory.waypoints = undefined;
+  creep.memory.waypointIdx = undefined;
+  creep.memory.expandOpId = undefined;
+}
+
+/**
+ * Moves energy donor→target through their terminals instead of couriers when both
+ * rooms are wired for it, which beats a two-room courier shuttle by a wide margin.
+ *
+ * The amount is clamped by the real transaction cost, so the donor terminal is
+ * never asked to send more than it holds.
+ */
+function bridgeTerminals(
+  donor: Room | undefined,
+  target: Room | undefined,
+  op: OperationRecord,
+  busyTerminals?: Set<string>,
+): void {
+  if (donor === undefined) {
+    return;
+  }
+  const donorTerminal = donor.terminal;
+  if (
+    donorTerminal === undefined ||
+    !donorTerminal.my ||
+    donorTerminal.cooldown !== 0 ||
+    busyTerminals?.has(donor.name)
+  ) {
+    return;
+  }
+  const targetTerminal = target?.terminal;
+  if (targetTerminal === undefined || !targetTerminal.my) {
+    return;
+  }
+  const targetStorage = target?.storage;
+  if (targetStorage === undefined || !targetStorage.my) {
+    return;
+  }
+  if ((targetStorage.store[RESOURCE_ENERGY] ?? 0) >= TARGET_STORAGE_GOAL) {
+    return;
+  }
+  if ((donor.storage?.store[RESOURCE_ENERGY] ?? 0) <= DONOR_STORAGE_RESERVE) {
+    return;
+  }
+  const staged = donorTerminal.store[RESOURCE_ENERGY] ?? 0;
+  if (staged < BRIDGE_TERMINAL_SOURCE) {
+    return;
+  }
+  if (targetTerminal.store.getFreeCapacity(RESOURCE_ENERGY) < BRIDGE_TERMINAL_SPACE) {
+    return;
+  }
+
+  const distance = Game.map.getRoomLinearDistance(donorTerminal.room.name, targetTerminal.room.name);
+  const txCost = (amount: number): number =>
+    Game.market?.calcTransactionCost?.(amount, donorTerminal.room.name, targetTerminal.room.name) ??
+    estimateEnergyTxCost(amount, distance);
+
+  const amount = maxDealAmountForBudget(staged, BRIDGE_AMOUNT, txCost);
+  if (amount <= 0) {
+    return;
+  }
+
+  if (donorTerminal.send(RESOURCE_ENERGY, amount, targetTerminal.room.name) === OK) {
+    busyTerminals?.add(donor.name);
+    telemetry.log("info", "op", op.room, `terminal bridge ${amount} from ${donorTerminal.room.name}`);
+  }
+}
+
+/**
+ * Runs every creep committed to an expansion: travel, then work in the target
+ * room.
+ *
+ * A creep whose operation was paused, cancelled or completed is released
+ * immediately, handing it back to its local colony task queue on the next tick.
+ */
+export function runExpansionCreeps(
+  allCreeps: readonly Creep[],
+  operations: Record<string, OperationRecord>,
+): void {
+  for (const creep of allCreeps) {
+    if (creep.spawning || creep.memory.targetRoom === undefined) {
+      continue;
+    }
+
+    const role = creep.memory.role ?? inferRoleFromName(creep.name);
+    if (role !== "claimer" && role !== "pioneer" && role !== "courier") {
+      continue;
+    }
+
+    const op = creep.memory.expandOpId === undefined ? undefined : operations[creep.memory.expandOpId];
+    if (op === undefined || op.status !== "active") {
+      releaseExpeditionCreep(creep);
+      continue;
+    }
+
+    const targetRoom = creep.memory.targetRoom;
+
+    if (role === "courier") {
+      runCourier(creep);
+      continue;
+    }
+
+    if (creep.pos.roomName !== targetRoom) {
+      travelTowards(creep, targetRoom);
+      continue;
+    }
+
+    const room = Game.rooms[targetRoom];
+    if (room === undefined) {
+      travelTowards(creep, targetRoom);
+      continue;
+    }
+
+    if (role === "claimer") {
+      runClaimer(creep, room);
+    } else {
+      runPioneer(creep, room);
+    }
+  }
+}
+
+/** Walks one step along the waypoint chain towards `destRoom` (forward or reversed). */
+function travelTowards(creep: Creep, destRoom: string, reverseWaypoints = false): void {
+  const rawWaypoints = creep.memory.waypoints;
+  const waypoints =
+    reverseWaypoints && rawWaypoints !== undefined ? [...rawWaypoints].reverse() : rawWaypoints;
+  const hop = resolveNextHopRoom(
+    creep.pos.roomName,
+    destRoom,
+    waypoints,
+    creep.memory.waypointIdx,
+  );
+  creep.memory.waypointIdx = hop.nextWaypointIdx;
+  if (hop.atDestination) {
+    return;
+  }
+  moveCreep(creep, new RoomPosition(25, 25, hop.nextRoom), { range: 20 });
+}
+
+/**
+ * Claims the target controller (or attacks rival reservation), then releases
+ * the claimer once the room belongs to us.
+ */
+function runClaimer(creep: Creep, room: Room): void {
+  const controller = room.controller;
+  if (controller === null || controller === undefined) {
+    return;
+  }
+  if (controller.my) {
+    releaseExpeditionCreep(creep);
+    return;
+  }
+
+  if (!creep.pos.isNearTo(controller)) {
+    moveCreep(creep, controller, { range: 1 });
+    return;
+  }
+
+  const ownedByOther = controller.owner !== undefined && controller.owner !== null && !controller.my;
+  const reservedByOther =
+    controller.reservation !== undefined &&
+    controller.reservation !== null &&
+    controller.reservation.username !== creep.owner.username;
+
+  if (ownedByOther || reservedByOther) {
+    creep.attackController(controller);
+  } else {
+    creep.claimController(controller);
+  }
+}
+
+/**
+ * Settles the target room: waits for the claim, then refills itself and works
+ * the most valuable thing the room is missing.
+ */
+function runPioneer(creep: Creep, room: Room): void {
+  const controller = room.controller;
+  if (controller === null || controller === undefined) {
+    return;
+  }
+
+  if (!controller.my) {
+    // Wait near the controller until the claimer captures it (avoid wandering to distant sources).
+    if (!creep.pos.inRangeTo(controller, 3)) {
+      moveCreep(creep, controller, { range: 3 });
+    }
+    return;
+  }
+
+  const intel = roomIntel.get(room);
+  const used = creep.store[RESOURCE_ENERGY];
+  if (used === 0) {
+    creep.memory.working = false;
+  } else if (creep.store.getFreeCapacity(RESOURCE_ENERGY) === 0) {
+    creep.memory.working = true;
+  } else if (creep.memory.working === undefined) {
+    creep.memory.working = used > 0;
+  }
+
+  if (!creep.memory.working) {
+    const acquired = acquireEnergy(creep, intel, { storageReserve: 0, allowHarvestFallback: true });
+    if (!acquired && used > 0) {
+      creep.memory.working = true;
+    } else {
+      return;
+    }
+  }
+
+  performPioneerWork(creep, intel);
+}
+
+/**
+ * Pioneer work, in the order a bootstrapping colony needs it: spawns first
+ * (nothing else can be produced without them, and there are no haulers yet),
+ * then an emergency upgrade, then construction, then repairs, then upgrade.
+ */
+function performPioneerWork(creep: Creep, intel: TickRoomIntel): void {
+  const room = intel.room;
+
+  if (intel.spawns.length > 0 && (intel.creepsByRole["hauler"]?.length ?? 0) === 0) {
+    const hungry = [...intel.spawns, ...intel.extensions].find(
+      (spawner) => spawner.store.getFreeCapacity(RESOURCE_ENERGY) > 0,
+    );
+    if (hungry !== undefined) {
+      serviceTarget(creep, hungry, (target) => creep.transfer(target, RESOURCE_ENERGY), 1);
+      return;
+    }
+  }
+
+  const controller = room.controller;
+  if (controller !== null && controller !== undefined && (controller.ticksToDowngrade ?? 99_999) < DOWNGRADE_GUARD) {
+    serviceTarget(creep, controller, (target) => creep.upgradeController(target), 3);
+    return;
+  }
+
+  const site = pickConstructionSite(intel.constructionSites.filter((s) => s.my));
+  if (site !== undefined) {
+    serviceTarget(creep, site, (target) => creep.build(target), 3);
+    return;
+  }
+
+  const damaged = intel.structures.find(
+    (structure) =>
+      structure.structureType !== STRUCTURE_WALL &&
+      structure.structureType !== STRUCTURE_RAMPART &&
+      structure.hits < structure.hitsMax * 0.5,
+  );
+  if (damaged !== undefined) {
+    serviceTarget(creep, damaged, (target) => creep.repair(target), 3);
+    return;
+  }
+
+  if (controller !== null && controller !== undefined) {
+    serviceTarget(creep, controller, (target) => creep.upgradeController(target), 3);
+  }
+}
+
+/**
+ * Builds the site the room needs most: a spawn before anything, then the
+ * containers that let haulers work, then extensions, towers and storage.
+ */
+function pickConstructionSite(sites: readonly ConstructionSite[]): ConstructionSite | undefined {
+  let best: ConstructionSite | undefined;
+  for (const site of sites) {
+    if (best === undefined) {
+      best = site;
+      continue;
+    }
+    const rank = siteRank(site);
+    const bestRank = siteRank(best);
+    if (rank < bestRank || (rank === bestRank && site.progress > best.progress)) {
+      best = site;
+    }
+  }
+  return best;
+}
+
+/** Build priority of a construction site by structure type. */
+function siteRank(site: ConstructionSite): number {
+  switch (site.structureType) {
+    case STRUCTURE_SPAWN:
+      return 0;
+    case STRUCTURE_CONTAINER:
+      return 1;
+    case STRUCTURE_EXTENSION:
+      return 2;
+    case STRUCTURE_TOWER:
+      return 3;
+    case STRUCTURE_STORAGE:
+      return 4;
+    default:
+      return 5;
+  }
+}
+
+/**
+ * Walks to a target and performs the action once in range.
+ */
+function serviceTarget<T extends RoomObject>(
+  creep: Creep,
+  target: T,
+  act: (target: T) => number,
+  range: number,
+): void {
+  if (!creep.pos.inRangeTo(target, range)) {
+    moveCreep(creep, target, { range });
+    return;
+  }
+  act(target);
+}
+
+/**
+ * Shuttles energy donor→target one room at a time.
+ *
+ * The donor's storage is only drained while it stays above its own working
+ * reserve, so the expansion cannot starve the colony that funds it.
+ */
+function runCourier(creep: Creep): void {
+  const targetRoom = creep.memory.targetRoom;
+  const donorRoom = creep.memory.donorRoom;
+  if (targetRoom === undefined) {
+    return;
+  }
+
+  const used = creep.store[RESOURCE_ENERGY];
+  if (used === 0) {
+    if (creep.memory.working !== false) {
+      creep.memory.working = false;
+      creep.memory.waypointIdx = 0;
+    }
+  } else if (creep.store.getFreeCapacity(RESOURCE_ENERGY) === 0) {
+    if (creep.memory.working !== true) {
+      creep.memory.working = true;
+      creep.memory.waypointIdx = 0;
+    }
+  } else if (creep.memory.working === undefined) {
+    creep.memory.working = false;
+  }
+
+  if (!creep.memory.working) {
+    if (donorRoom === undefined) {
+      return;
+    }
+    if (creep.pos.roomName !== donorRoom) {
+      travelTowards(creep, donorRoom, true);
+      return;
+    }
+
+    const room = Game.rooms[donorRoom];
+    if (room === undefined) {
+      return;
+    }
+
+    const storage = room.storage;
+    const storageEnergy = storage?.my ? (storage.store[RESOURCE_ENERGY] ?? 0) : 0;
+    if (storage !== null && storage !== undefined && storage.my && storageEnergy > 50_000) {
+      const withdrawAmount = Math.min(creep.store.getFreeCapacity(RESOURCE_ENERGY), storageEnergy - 50_000);
+      drawFrom(creep, storage, withdrawAmount);
+      return;
+    }
+    const terminal = room.terminal;
+    if (terminal !== null && terminal !== undefined && terminal.my && (terminal.store[RESOURCE_ENERGY] ?? 0) > 10_000) {
+      drawFrom(creep, terminal);
+      return;
+    }
+    // Keep donor storage reserve intact; never draw storage down to zero.
+    const acquired = acquireEnergy(creep, roomIntel.get(room), {
+      storageReserve: 50_000,
+      allowHarvestFallback: false,
+    });
+    if (!acquired && used > 0) {
+      creep.memory.working = true;
+      creep.memory.waypointIdx = 0;
+    }
+    return;
+  }
+
+  if (creep.pos.roomName !== targetRoom) {
+    travelTowards(creep, targetRoom, false);
+    return;
+  }
+
+  const room = Game.rooms[targetRoom];
+  if (room === undefined) {
+    return;
+  }
+
+  const storage = room.storage;
+  if (storage !== null && storage !== undefined && storage.my && storage.store.getFreeCapacity(RESOURCE_ENERGY) > 0) {
+    depositTo(creep, storage);
+    return;
+  }
+  const terminal = room.terminal;
+  if (terminal !== null && terminal !== undefined && terminal.my && terminal.store.getFreeCapacity(RESOURCE_ENERGY) > 0) {
+    depositTo(creep, terminal);
+    return;
+  }
+
+  const intel = roomIntel.get(room);
+  const container = nearestObject(
+    creep.pos,
+    intel.containers.filter((c) => c.store.getFreeCapacity(RESOURCE_ENERGY) > 0),
+  );
+  if (container !== undefined) {
+    depositTo(creep, container);
+    return;
+  }
+
+  const spawner = intel.spawns.find((spawn) => spawn.store.getFreeCapacity(RESOURCE_ENERGY) > 0);
+  if (spawner !== undefined) {
+    depositTo(creep, spawner);
+  }
+}
+
+/** Withdraws energy from a store, walking to it when out of reach. */
+function drawFrom(creep: Creep, target: Structure, amount?: number): void {
+  if (creep.pos.isNearTo(target)) {
+    creep.withdraw(target, RESOURCE_ENERGY, amount);
+  } else {
+    moveCreep(creep, target, { range: 1 });
+  }
+}
+
+/** Transfers carried energy into a store, walking to it when out of reach. */
+function depositTo(creep: Creep, target: Structure): void {
+  if (creep.pos.isNearTo(target)) {
+    creep.transfer(target, RESOURCE_ENERGY);
+  } else {
+    moveCreep(creep, target, { range: 1 });
+  }
+}

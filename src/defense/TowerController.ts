@@ -5,7 +5,8 @@
  * that a burst kills cheaply; player hostiles are left to the active defenders unless
  * the room has no defender alive and the operator explicitly enabled the fallback;
  * injured allies are healed only once the towers hold enough energy for it to be
- * worth the cost.
+ * worth the cost; and when nothing needs shooting at, a road or container close
+ * to collapsing gets one emergency repair shot before it breaks the haul route.
  */
 import "../types/memory.ts";
 import type { TickRoomIntel } from "../core/RoomIntel.ts";
@@ -14,6 +15,12 @@ import { telemetry } from "../telemetry/TelemetryLogger.ts";
 
 /** Minimum tower energy for a single attack/heal shot. */
 const MIN_SHOT_ENERGY = 10;
+
+/** Hit ratio below which a road or container is treated as about to break. */
+const CRITICAL_REPAIR_RATIO = 0.25;
+
+/** Minimum tower energy worth spending on an emergency road/container repair shot. */
+const MIN_TOWER_REPAIR_ENERGY = 700;
 
 /** Defaults applied when a room has no tower policy yet. */
 const DEFAULT_POLICY: TowerPolicy = {
@@ -113,6 +120,36 @@ function selectMostInjuredAlly(allies: readonly Creep[]): Creep | undefined {
   return best;
 }
 
+/**
+ * Picks the road or container closest to collapsing: the lowest `hits / hitsMax`
+ * ratio among structures already below `CRITICAL_REPAIR_RATIO` of their hits.
+ * Walls and ramparts decay slowly and are handled by wallbuilders, so they are
+ * ignored here. Structure types are compared as literal strings so the helper
+ * stays testable without Screeps globals.
+ */
+export function selectCriticalRepairTarget<
+  T extends { hits: number; hitsMax: number; structureType: string },
+>(structures: readonly T[]): T | undefined {
+  let best: T | undefined;
+  let bestRatio = Number.POSITIVE_INFINITY;
+
+  for (const structure of structures) {
+    if (structure.structureType !== "road" && structure.structureType !== "container") {
+      continue;
+    }
+    if (structure.hits >= structure.hitsMax * CRITICAL_REPAIR_RATIO) {
+      continue;
+    }
+    const ratio = structure.hits / Math.max(1, structure.hitsMax);
+    if (ratio < bestRatio) {
+      best = structure;
+      bestRatio = ratio;
+    }
+  }
+
+  return best;
+}
+
 export class TowerController {
   /**
    * Focus-fires every tower that holds enough energy at one target and returns how
@@ -186,6 +223,19 @@ export class TowerController {
       for (const tower of intel.towers) {
         if (tower.store[RESOURCE_ENERGY] >= policy.minHealEnergy) {
           tower.heal(target);
+        }
+      }
+      return;
+    }
+
+    // Emergency repair: a road or container under a quarter of its hits is about
+    // to break the haul route, so it outranks routine wall maintenance. Only the
+    // first funded tower fires so one tick spends at most a single repair shot.
+    const critical = selectCriticalRepairTarget(intel.structures);
+    if (critical) {
+      for (const tower of intel.towers) {
+        if (tower.store[RESOURCE_ENERGY] >= MIN_TOWER_REPAIR_ENERGY && tower.repair(critical) === OK) {
+          break;
         }
       }
     }

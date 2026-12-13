@@ -6,6 +6,8 @@ export type CreepRoleTag =
   | "wallbuilder"
   | "defender"
   | "claimer"
+  | "pioneer"
+  | "courier"
   | "scout";
 
 export type TaskScope = "colony" | "operation" | "manual";

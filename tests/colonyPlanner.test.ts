@@ -1,3 +1,9 @@
+const globalScope = globalThis as Record<string, unknown>;
+globalScope["STRUCTURE_WALL"] = "wall";
+globalScope["STRUCTURE_RAMPART"] = "rampart";
+globalScope["STRUCTURE_ROAD"] = "road";
+globalScope["STRUCTURE_CONTAINER"] = "container";
+
 import { describe, expect, it } from "vitest";
 import { buildMinerBody } from "../src/colony/BodyBuilder.ts";
 import {
@@ -6,6 +12,7 @@ import {
   evaluateUpgradePlan,
   pickIdleParkStep,
   pickStableFortTarget,
+  selectDamagedStructures,
 } from "../src/colony/ColonyPlanner.ts";
 import { Priority } from "../src/constants/priorities.ts";
 import { updateMoveProgress } from "../src/movement/MoveHelper.ts";
@@ -92,6 +99,30 @@ describe("computeHaulerPlan", () => {
     });
     expect(early.desired).toBe(1);
     expect(early.needsSpawn).toBe(true);
+  });
+
+  it("keeps a hauler pair running while a sell operation stages terminal energy", () => {
+    const idleLinkedRoom = computeHaulerPlan({
+      unlinkedSourceDists: [],
+      hasStorage: true,
+      hasStorageLink: true,
+      hasDroppedOrContainers: false,
+      haulers: [],
+      energyCapacity: 1200,
+    });
+    expect(idleLinkedRoom.desired).toBe(1);
+
+    const selling = computeHaulerPlan({
+      unlinkedSourceDists: [],
+      hasStorage: true,
+      hasStorageLink: true,
+      hasDroppedOrContainers: false,
+      hasActiveSellEnergy: true,
+      haulers: [],
+      energyCapacity: 1200,
+    });
+    expect(selling.desired).toBe(2);
+    expect(selling.needsSpawn).toBe(true);
   });
 });
 
@@ -294,5 +325,67 @@ describe("pickIdleParkStep", () => {
         () => 0,
       ),
     ).toBeUndefined();
+  });
+});
+
+function structure(id: string, structureType: string, hits: number, hitsMax: number): Structure {
+  return { id, structureType, hits, hitsMax } as unknown as Structure;
+}
+
+function ids(structures: Structure[]): string[] {
+  return structures.map((s) => s.id);
+}
+
+describe("selectDamagedStructures", () => {
+  it("puts collapsing structures first, then roads, then containers, and skips forts", () => {
+    const picked = selectDamagedStructures(
+      [
+        structure("container", STRUCTURE_CONTAINER, 170_000, 250_000), // 68% -> container tier
+        structure("road-worn", STRUCTURE_ROAD, 600, 1_000), // 60% -> road tier
+        structure("road-critical", STRUCTURE_ROAD, 200, 1_000), // 20% -> critical tier
+        structure("wall", STRUCTURE_WALL, 100, 3_000),
+        structure("rampart", STRUCTURE_RAMPART, 100, 3_000),
+      ],
+      new Set<string>(),
+    );
+    expect(ids(picked)).toEqual(["road-critical", "road-worn", "container"]);
+  });
+
+  it("prefers a worn road over a slightly damaged container", () => {
+    const picked = selectDamagedStructures(
+      [
+        structure("container", STRUCTURE_CONTAINER, 185_000, 250_000), // 74%
+        structure("road", STRUCTURE_ROAD, 600, 1_000), // 60%
+      ],
+      new Set<string>(),
+    );
+    expect(ids(picked)).toEqual(["road", "container"]);
+  });
+
+  it("caps the queue at MAX_REPAIR_TASKS, keeping the weakest targets", () => {
+    const structures = Array.from({ length: 12 }, (_, i) =>
+      structure(`road-${i}`, STRUCTURE_ROAD, 500 * (i + 1), 10_000),
+    );
+    const picked = selectDamagedStructures(structures, new Set<string>());
+    expect(picked.length).toBe(8);
+    expect(ids(picked)).toEqual([
+      "road-0",
+      "road-1",
+      "road-2",
+      "road-3",
+      "road-4",
+      "road-5",
+      "road-6",
+      "road-7",
+    ]);
+  });
+
+  it("keeps an active repair target until it is fully restored", () => {
+    const healthyRoad = structure("road", STRUCTURE_ROAD, 900, 1_000); // above the road threshold
+
+    expect(selectDamagedStructures([healthyRoad], new Set<string>())).toEqual([]);
+    expect(ids(selectDamagedStructures([healthyRoad], new Set(["road"])))).toEqual(["road"]);
+    // Once the repair lands the last hit, the target is dropped again.
+    expect(selectDamagedStructures([structure("road", STRUCTURE_ROAD, 1_000, 1_000)], new Set(["road"]))).toEqual([]);
   });
 });

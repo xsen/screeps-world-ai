@@ -149,6 +149,48 @@ export function buildHaulerBody(budget: number, hasRoads = true): BodyPartConsta
   );
 }
 
+/**
+ * Expedition claimer: one CLAIM part (600 energy) plus the fewest MOVE parts
+ * that still let it reach and hold a distant controller, 1..5 of them.
+ */
+export function buildClaimerBody(budget: number): BodyPartConstant[] {
+  if (budget < 650) return [];
+
+  const moveCount = Math.min(5, Math.max(1, Math.floor((budget - 600) / 50)));
+  const body: BodyPartConstant[] = ["claim"];
+  for (let i = 0; i < moveCount; i += 1) body.push("move");
+  return body;
+}
+
+/** One offroad pioneer unit: 1 WORK + 1 CARRY + 2 MOVE (250 energy, 4 parts). */
+const PIONEER_UNIT: readonly BodyPartConstant[] = ["work", "carry", "move", "move"];
+const PIONEER_UNIT_COST = calcBodyCost(PIONEER_UNIT);
+
+/**
+ * Expedition pioneer: settles a new room, so it needs work to build and carry
+ * to haul material. Built from whole 1:1:2 units only, capped at `MAX_BODY_PARTS`.
+ */
+export function buildPioneerBody(budget: number): BodyPartConstant[] {
+  if (budget < 200) return [];
+  if (budget < 250) return ["work", "carry", "move"];
+
+  const units = Math.min(
+    Math.floor(budget / PIONEER_UNIT_COST),
+    Math.floor(MAX_BODY_PARTS / PIONEER_UNIT.length),
+  );
+
+  const body: BodyPartConstant[] = [];
+  for (let unit = 0; unit < units; unit += 1) {
+    body.push(...PIONEER_UNIT);
+  }
+  return body;
+}
+
+/** Expedition courier: 1:1 CARRY:MOVE, the ratio that walks offroad between rooms. */
+export function buildCourierBody(budget: number): BodyPartConstant[] {
+  return buildHaulerBody(budget, false);
+}
+
 /** Generalist used to build and repair anything in the colony. */
 export function buildWorkerBody(budget: number): BodyPartConstant[] {
   if (budget < 200) return [];

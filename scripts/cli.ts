@@ -25,7 +25,7 @@ import type {
   LogLevel,
 } from "../src/types/telemetry.ts";
 import type { CommandAction, CommandBatch, CommandEnvelope } from "../src/types/command.ts";
-import type { OperationStatus, OperationType } from "../src/types/operation.ts";
+import type { OperationParams, OperationStatus, OperationType } from "../src/types/operation.ts";
 import type { TaskDescriptor } from "../src/types/task.ts";
 
 const DEFAULT_SHARD = "shard3";
@@ -334,7 +334,8 @@ function printSnapshot(snapshot: BotSnapshot, asJson: boolean): void {
     );
   }
   for (const operation of snapshot.operations) {
-    console.log(`op ${operation.id} ${operation.type} ${operation.room} ${operation.status}`);
+    const suffix = operation.note ? ` (${operation.note})` : "";
+    console.log(`op ${operation.id} ${operation.type} ${operation.room} ${operation.status}${suffix}`);
   }
 }
 
@@ -403,12 +404,18 @@ async function commandLogs(
   printEvents(events, options.limit, options.json);
 }
 
-async function commandOp(target: ApiTarget, verb: string, positionals: string[]): Promise<void> {
+async function commandOp(
+  target: ApiTarget,
+  verb: string,
+  positionals: string[],
+  paramsJson?: string,
+): Promise<void> {
   if (verb === "list") {
     const snapshot = await readSnapshot(target);
     const batch = await readCommandBatch(target);
     for (const operation of snapshot?.operations ?? []) {
-      console.log(`op ${operation.id} ${operation.type} ${operation.room} ${operation.status}`);
+      const suffix = operation.note ? ` (${operation.note})` : "";
+      console.log(`op ${operation.id} ${operation.type} ${operation.room} ${operation.status}${suffix}`);
     }
     for (const command of batch.commands) {
       if (command.action.kind.startsWith("op.")) {
@@ -421,14 +428,16 @@ async function commandOp(target: ApiTarget, verb: string, positionals: string[])
   if (verb === "add") {
     const [type, room] = positionals;
     if (!type || !room) {
-      throw new Error("usage: op add <type> <room> [note]");
+      throw new Error("usage: op add <type> <room> [note] [--params '<json>']");
     }
     const note = positionals.slice(2).join(" ");
+    const params = paramsJson ? (JSON.parse(paramsJson) as OperationParams) : undefined;
     await pushCommand(target, {
       kind: "op.add",
       type: type as OperationType,
       room,
       createdBy: "player",
+      params,
       note: note.length > 0 ? note : undefined,
     });
     return;
@@ -661,7 +670,7 @@ Usage: npm run cli -- <command> [flags]
 Commands
   status [--json]
   logs [--errors] [--room R] [--cat C] [--ticks N] [--limit N] [--json]
-  op list | op add <type> <room> [note] | op pause|resume|cancel <id>
+  op list | op add <type> <room> [note] [--params '<json>'] | op pause|resume|cancel <id>
   task list | task add '<json task>' | task cancel <id>
   defense scan <room> | defense config <room> [innerCap] [outerTargetHits] [--console]
   exec "<js expression>"
@@ -707,6 +716,7 @@ async function main(): Promise<void> {
       ticks: { type: "string" },
       limit: { type: "string" },
       interval: { type: "string" },
+      params: { type: "string" },
     },
   });
 
@@ -748,7 +758,7 @@ async function main(): Promise<void> {
     }
 
     case "op": {
-      await commandOp(target, rest[0] ?? "list", rest.slice(1));
+      await commandOp(target, rest[0] ?? "list", rest.slice(1), flagValue(values, "params"));
       return;
     }
 
