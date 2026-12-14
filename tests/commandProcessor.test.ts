@@ -1,5 +1,6 @@
 import { applyCommandAction, processCommandBatch, type CommandState } from "../src/control/CommandProcessor.ts";
 import type { CommandEnvelope } from "../src/types/command.ts";
+import type { RoomPlan } from "../src/types/plan.ts";
 import { describe, expect, it } from "vitest";
 
 function makeState(lastAckSeq = 0): CommandState {
@@ -8,6 +9,15 @@ function makeState(lastAckSeq = 0): CommandState {
     operations: {},
     manualTasks: {},
     rooms: {},
+  };
+}
+
+/** A small persisted plan: 1 spawn + 2 extensions + 1 road = 4 tiles. */
+function samplePlan(): RoomPlan {
+  return {
+    v: 1,
+    buildings: { spawn: [1275], extension: [1274, 1276], road: [1277] },
+    updatedAt: 7,
   };
 }
 
@@ -168,6 +178,103 @@ describe("applyCommandAction", () => {
 
     expect(state.settings.bucketReserve).toBe(12);
   });
+
+  it("stores a RoomPlan, stamps updatedAt, and reports the planned room", () => {
+    const state = makeState();
+
+    const result = applyCommandAction({ kind: "plan.set", room: "X0W0", plan: samplePlan() }, state, 4_242);
+
+    expect(result.planRoom).toBe("X0W0");
+    expect(state.rooms["X0W0"].plan).toEqual({ ...samplePlan(), updatedAt: 4_242 });
+    expect(result.log).toBe("plan.set X0W0 total=4 rebuild=false");
+  });
+
+  it("creates room memory on demand and echoes the rebuild flag", () => {
+    const state = makeState();
+
+    const result = applyCommandAction(
+      {
+        kind: "plan.set",
+        room: "X0W1",
+        plan: { v: 1, buildings: { constructedWall: [51, 101] }, rebuild: true, updatedAt: 1 },
+      },
+      state,
+      99,
+    );
+
+    expect(result.log).toBe("plan.set X0W1 total=2 rebuild=true");
+    expect(state.rooms["X0W1"].plan?.rebuild).toBe(true);
+  });
+
+  it("toggles rebuild, buildDefense and minDefenseRcl on an existing plan", () => {
+    const state = makeState();
+    state.rooms["X0W0"] = { plan: samplePlan() };
+
+    const result = applyCommandAction(
+      { kind: "plan.config", room: "X0W0", rebuild: true, buildDefense: false, minDefenseRcl: 6 },
+      state,
+      55,
+    );
+
+    expect(result.planRoom).toBe("X0W0");
+    expect(state.rooms["X0W0"].plan).toEqual({
+      v: 1,
+      buildings: { spawn: [1275], extension: [1274, 1276], road: [1277] },
+      updatedAt: 55,
+      rebuild: true,
+      buildDefense: false,
+      minDefenseRcl: 6,
+    });
+    expect(result.log).toBe("plan.config X0W0 rebuild=true buildDefense=false minDefenseRcl=6");
+  });
+
+  it("echoes plan defaults and only stamps updatedAt when no field is given", () => {
+    const state = makeState();
+    state.rooms["X0W0"] = { plan: { v: 1, buildings: { spawn: [1275] }, updatedAt: 10 } };
+
+    const result = applyCommandAction({ kind: "plan.config", room: "X0W0" }, state, 56);
+
+    expect(result.log).toBe("plan.config X0W0 rebuild=false buildDefense=true minDefenseRcl=4");
+    expect(state.rooms["X0W0"].plan).toEqual({ v: 1, buildings: { spawn: [1275] }, updatedAt: 56 });
+  });
+
+  it("rejects plan.config for a room without a plan and creates no room memory", () => {
+    const state = makeState();
+
+    const result = applyCommandAction({ kind: "plan.config", room: "X0W1", rebuild: true }, state, 60);
+
+    expect(result.log).toBe("plan.config X0W1 rejected: no plan");
+    expect(result.planRoom).toBeUndefined();
+    expect(state.rooms["X0W1"]).toBeUndefined();
+  });
+
+  it("deletes the stored plan with plan.clear while leaving other room memory alone", () => {
+    const state = makeState();
+    state.rooms["X0W0"] = {
+      plan: samplePlan(),
+      towerPolicy: { focusInvaders: true, fallbackTowerDefense: true, minHealEnergy: 200 },
+    };
+
+    const result = applyCommandAction({ kind: "plan.clear", room: "X0W0" }, state, 70);
+
+    expect(result.log).toBe("plan.clear X0W0 ok");
+    expect(state.rooms["X0W0"].plan).toBeUndefined();
+    expect(state.rooms["X0W0"].towerPolicy).toEqual({
+      focusInvaders: true,
+      fallbackTowerDefense: true,
+      minHealEnergy: 200,
+    });
+  });
+
+  it("treats plan.clear as a no-op when the room has no plan", () => {
+    const state = makeState();
+
+    const result = applyCommandAction({ kind: "plan.clear", room: "X0W9" }, state, 71);
+
+    expect(result.log).toBe("plan.clear X0W9 noop: no plan");
+    expect(result.planRoom).toBeUndefined();
+    expect(state.rooms["X0W9"]).toBeUndefined();
+  });
 });
 
 describe("processCommandBatch", () => {
@@ -244,11 +351,47 @@ describe("processCommandBatch", () => {
     expect(effects.logs[2]).toContain("op.add");
   });
 
+  it("deduplicates planRooms, drops cleared rooms, and rejects malformed plan.set", () => {
+    const state = makeState();
+
+    const effects = processCommandBatch(
+      {
+        commands: [
+          { seq: 1, issuedAt: 1, source: "agent", action: { kind: "plan.set", room: "X0W0", plan: samplePlan() } },
+          { seq: 2, issuedAt: 2, source: "agent", action: { kind: "plan.config", room: "X0W0", rebuild: true } },
+          { seq: 3, issuedAt: 3, source: "agent", action: { kind: "plan.clear", room: "X0W0" } },
+          { seq: 4, issuedAt: 4, source: "agent", action: { kind: "plan.set", room: "X0W1", plan: samplePlan() } },
+          { seq: 5, issuedAt: 5, source: "agent", action: { kind: "plan.config", room: "X0W1", rebuild: true } },
+          {
+            seq: 6,
+            issuedAt: 6,
+            source: "agent",
+            action: { kind: "plan.set", room: "X0W2", plan: {} as unknown as ReturnType<typeof samplePlan> },
+          },
+          { seq: 7, issuedAt: 7, source: "agent", action: { kind: "plan.config", room: "X0W5" } },
+        ],
+      },
+      state,
+      500,
+    );
+
+    expect(effects.planRooms).toEqual(["X0W1"]);
+    expect(effects.scanRooms).toEqual([]);
+    expect(effects.ackedSeqs).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    expect(effects.logs[2]).toBe("plan.clear X0W0 ok");
+    expect(effects.logs[5]).toContain("malformed plan");
+    expect(effects.logs[6]).toBe("plan.config X0W5 rejected: no plan");
+    expect(state.rooms["X0W0"].plan).toBeUndefined();
+    expect(state.rooms["X0W1"].plan?.rebuild).toBe(true);
+    expect(state.settings.lastAckSeq).toBe(7);
+  });
+
   it("returns empty effects for an empty inbox", () => {
     const state = makeState(5);
 
     expect(processCommandBatch({ commands: [] }, state, 1)).toEqual({
       scanRooms: [],
+      planRooms: [],
       ackedSeqs: [],
       logs: [],
     });

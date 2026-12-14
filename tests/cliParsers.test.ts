@@ -1,4 +1,10 @@
-import { mapStackWithSourceMap, parseErrorLines, parseEventLines } from "../scripts/cli.ts";
+import {
+  buildPlanApplyPayload,
+  mapStackWithSourceMap,
+  parseErrorLines,
+  parseEventLines,
+  resolvePlanFlags,
+} from "../scripts/cli.ts";
 import { describe, expect, it } from "vitest";
 
 /** Minimal hand-written V3 map: generated 1:1 -> src/main.ts:1:0 (loop), 2:1 -> src/main.ts:2:0 (runKernel). */
@@ -97,5 +103,137 @@ describe("mapStackWithSourceMap", () => {
     const stack = "Error: nope\n    at unknown (main.umd.cjs:99:42)";
 
     expect(await mapStackWithSourceMap(stack, SYNTHETIC_MAP)).toBe(stack);
+  });
+});
+
+/** A hand-written `screeps-room-planner` export, including keys the CLI must ignore. */
+const PLANNER_JSON = JSON.stringify({
+  name: "X0W0",
+  shard: "shard3",
+  rcl: 3,
+  buildings: {
+    spawn: [{ x: 25, y: 25 }],
+    extension: [{ x: 26, y: 25 }, { x: 24, y: 25 }, { x: 24, y: 25 }],
+    road: [{ x: 25, y: 26 }],
+    rampart: [{ x: 25, y: 25 }],
+  },
+  roomFeatures: { terrain: "0101", portal: { x: 0, y: 25, destination: "X1W0", decay: 30 } },
+});
+
+describe("buildPlanApplyPayload", () => {
+  it("packs planner points, defaults the room from raw.name, and summarizes tiles", () => {
+    const payload = buildPlanApplyPayload(PLANNER_JSON);
+
+    expect(payload.room).toBe("X0W0");
+    expect(payload.plan).toEqual({
+      v: 1,
+      buildings: {
+        spawn: [1275],
+        extension: [1225, 1325],
+        road: [1276],
+        rampart: [1275],
+      },
+      updatedAt: 0,
+    });
+    expect(payload.summary).toEqual({
+      total: 5,
+      byType: { spawn: 1, extension: 2, road: 1, rampart: 1 },
+    });
+    expect(payload.action).toEqual({ kind: "plan.set", room: "X0W0", plan: payload.plan });
+  });
+
+  it("drops roomFeatures and other planner-only keys from the persisted plan", () => {
+    const plan = buildPlanApplyPayload(PLANNER_JSON).plan as unknown as Record<string, unknown>;
+
+    expect(Object.keys(plan).sort()).toEqual(["buildings", "updatedAt", "v"]);
+    expect(plan).not.toHaveProperty("roomFeatures");
+    expect(plan.buildings).not.toHaveProperty("roomFeatures");
+  });
+
+  it("lets --room override the planner name and forwards the tuning flags", () => {
+    const payload = buildPlanApplyPayload(PLANNER_JSON, {
+      room: "N1E1",
+      rebuild: true,
+      buildDefense: false,
+      minDefenseRcl: 6,
+    });
+
+    expect(payload.room).toBe("N1E1");
+    expect(payload.action.room).toBe("N1E1");
+    expect(payload.plan).toMatchObject({ rebuild: true, buildDefense: false, minDefenseRcl: 6 });
+  });
+
+  it("omits tuning keys entirely when no flags were given", () => {
+    const plan = buildPlanApplyPayload(PLANNER_JSON).plan as unknown as Record<string, unknown>;
+
+    expect(plan).not.toHaveProperty("rebuild");
+    expect(plan).not.toHaveProperty("buildDefense");
+    expect(plan).not.toHaveProperty("minDefenseRcl");
+  });
+
+  it("throws when neither raw.name nor opts.room provides a room", () => {
+    expect(() =>
+      buildPlanApplyPayload(JSON.stringify({ buildings: { spawn: [{ x: 10, y: 10 }] } })),
+    ).toThrow(/--room/);
+
+    expect(() => buildPlanApplyPayload(JSON.stringify({ name: "   ", buildings: {} }))).toThrow(/--room/);
+  });
+
+  it("wraps invalid JSON in a clear error", () => {
+    expect(() => buildPlanApplyPayload("{ not json")).toThrow(/not valid JSON/);
+    expect(() => buildPlanApplyPayload("[]")).toThrow(/JSON object/);
+  });
+
+  it("rejects planner payloads with missing buildings or invalid points", () => {
+    expect(() => buildPlanApplyPayload(JSON.stringify({ name: "X0W0" }))).toThrow(/'buildings' object/);
+    expect(() =>
+      buildPlanApplyPayload(JSON.stringify({ name: "X0W0", buildings: { spawn: [{ x: 0, y: 25 }] } })),
+    ).toThrow(/outside the buildable/);
+    expect(() =>
+      buildPlanApplyPayload(JSON.stringify({ name: "X0W0", buildings: { spawn: [{ x: 1.5, y: 25 }] } })),
+    ).toThrow(/integer coordinates/);
+    expect(() =>
+      buildPlanApplyPayload(JSON.stringify({ name: "X0W0", buildings: { keepLair: [{ x: 10, y: 10 }] } })),
+    ).toThrow(/unknown structure type/);
+    expect(() =>
+      buildPlanApplyPayload(
+        JSON.stringify({
+          name: "X0W0",
+          buildings: { spawn: [{ x: 10, y: 10 }], constructedWall: [{ x: 10, y: 10 }] },
+        }),
+      ),
+    ).toThrow(/conflicts/);
+  });
+});
+
+describe("resolvePlanFlags", () => {
+  it("returns nothing when no plan flags are present", () => {
+    expect(resolvePlanFlags({ room: "X0W0", json: true })).toEqual({});
+  });
+
+  it("reads --rebuild, --no-defense, and --min-defense-rcl 5", () => {
+    expect(resolvePlanFlags({ rebuild: true })).toEqual({ rebuild: true });
+    expect(resolvePlanFlags({ "no-defense": true })).toEqual({ buildDefense: false });
+    expect(resolvePlanFlags({ "min-defense-rcl": "5" })).toEqual({ minDefenseRcl: 5 });
+    expect(resolvePlanFlags({ "no-rebuild": true, defense: true, "min-defense-rcl": "0" })).toEqual({
+      rebuild: false,
+      buildDefense: true,
+      minDefenseRcl: 0,
+    });
+  });
+
+  it("rejects a flag combined with its negation", () => {
+    expect(() => resolvePlanFlags({ rebuild: true, "no-rebuild": true })).toThrow(/--rebuild \/ --no-rebuild/);
+    expect(() => resolvePlanFlags({ defense: true, "no-defense": true })).toThrow(/--defense \/ --no-defense/);
+  });
+
+  it("rejects a --min-defense-rcl that is not an integer in 0..8", () => {
+    for (const bad of ["abc", "-1", "2.5", "", "9"]) {
+      expect(() => resolvePlanFlags({ "min-defense-rcl": bad })).toThrow(/--min-defense-rcl/);
+    }
+  });
+
+  it("ignores --min-defense-rcl when parseArgs gives a boolean instead of a string", () => {
+    expect(resolvePlanFlags({ "min-defense-rcl": true })).toEqual({});
   });
 });

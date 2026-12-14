@@ -1,6 +1,7 @@
 import type { RoomDefenseMemory, TowerPolicy } from "./defense.ts";
 import type { OperationRecord } from "./operation.ts";
 import type { CreepRoleTag, TaskDescriptor } from "./task.ts";
+import type { RoomPlan } from "./plan.ts";
 
 export interface BotSettingsMemory {
   bucketReserve: number;
@@ -15,6 +16,7 @@ declare global {
     towerPolicy?: TowerPolicy;
     remotes?: string[];
     maintainingRcl8?: boolean;
+    plan?: RoomPlan;
   }
 
   interface CreepMemory {

@@ -1,9 +1,11 @@
 import { Priority } from "../constants/priorities.ts";
 import { SEGMENTS } from "../constants/segments.ts";
+import { parseRoomPlannerJson, summarizeRoomPlan } from "../colony/RoomLayoutPlanner.ts";
 import { telemetry } from "../telemetry/TelemetryLogger.ts";
 import type { RoomDefenseMemory, TowerPolicy } from "../types/defense.ts";
 import type { BotSettingsMemory } from "../types/memory.ts";
 import type { CommandAction, CommandBatch, CommandEnvelope } from "../types/command.ts";
+import type { PlanStructureType, RawPlannerJson, RoomPlan } from "../types/plan.ts";
 import type {
   OperationParams,
   OperationRecord,
@@ -38,9 +40,13 @@ export interface CommandState {
   rooms: Record<string, RoomMemory>;
 }
 
-/** Everything a batch produced: rooms to rescan, acknowledged sequence numbers and log lines. */
+/**
+ * Everything a batch produced: rooms to rescan, rooms to re-sync a layout for,
+ * acknowledged sequence numbers and log lines.
+ */
 export interface CommandEffects {
   scanRooms: string[];
+  planRooms: string[];
   ackedSeqs: number[];
   logs: string[];
 }
@@ -57,9 +63,34 @@ export interface DefenseConfigOptions {
   focusInvaders?: boolean;
 }
 
+/** Layout tuning options accepted by the console API. */
+export interface PlanConfigOptions {
+  rebuild?: boolean;
+  buildDefense?: boolean;
+  minDefenseRcl?: number;
+}
+
+/** `bot.plan.status()` result for a room that has a stored layout plan. */
+export interface PlanConsoleStatus {
+  room: string;
+  total: number;
+  byType: Partial<Record<PlanStructureType, number>>;
+  rebuild: boolean;
+  buildDefense: boolean;
+  minDefenseRcl: number;
+  updatedAt: number;
+}
+
+/** `bot.plan.status()` result for a room without a stored layout plan. */
+export interface PlanConsoleStatusMissing {
+  room: string;
+  hasPlan: false;
+}
+
 /** Optional hooks the kernel can inject so the console mirrors live behaviour. */
 export interface ConsoleHandlers {
   onDefenseScan?: (room: string) => string;
+  onPlanSync?: (room: string) => string;
   getStatus?: () => unknown;
 }
 
@@ -83,6 +114,12 @@ export interface ConsoleApi {
   defense: {
     scan(room: string): string;
     config(room: string, opts?: DefenseConfigOptions): string;
+  };
+  plan: {
+    status(room: string): PlanConsoleStatus | PlanConsoleStatusMissing;
+    set(room: string, raw: RawPlannerJson, opts?: PlanConfigOptions): string;
+    config(room: string, opts?: PlanConfigOptions): string;
+    clear(room: string): string;
   };
   config: {
     set(key: "bucketReserve" | "snapshotInterval" | "statsInterval", value: number): string;
@@ -122,7 +159,7 @@ export function applyCommandAction(
   action: CommandAction,
   state: CommandState,
   currentTick: number,
-): { scanRoom?: string; log: string } {
+): { scanRoom?: string; planRoom?: string; clearPlanRoom?: string; log: string } {
   switch (action.kind) {
     case "op.add": {
       const id = action.id ?? `op-${action.type}-${action.room}-${currentTick}`;
@@ -227,6 +264,61 @@ export function applyCommandAction(
       state.settings[action.key] = action.value;
       return { log: `config.set ${action.key}=${action.value}` };
     }
+
+    case "plan.set": {
+      if (
+        !action.plan ||
+        typeof action.plan !== "object" ||
+        !action.plan.buildings ||
+        typeof action.plan.buildings !== "object" ||
+        Array.isArray(action.plan.buildings)
+      ) {
+        return { log: `plan.set ${action.room} rejected: malformed plan` };
+      }
+      const roomMemory = ensureRoomMemory(state, action.room);
+      roomMemory.plan = { ...action.plan, updatedAt: currentTick };
+      const summary = summarizeRoomPlan(roomMemory.plan);
+      return {
+        planRoom: action.room,
+        log:
+          `plan.set ${action.room} total=${summary.total} ` +
+          `rebuild=${Boolean(roomMemory.plan.rebuild)}`,
+      };
+    }
+
+    case "plan.config": {
+      const plan = state.rooms[action.room]?.plan;
+      if (!plan) {
+        return { log: `plan.config ${action.room} rejected: no plan` };
+      }
+      if (action.minDefenseRcl !== undefined) {
+        if (!Number.isInteger(action.minDefenseRcl) || action.minDefenseRcl < 0 || action.minDefenseRcl > 8) {
+          return { log: `plan.config ${action.room} rejected: invalid minDefenseRcl` };
+        }
+        plan.minDefenseRcl = action.minDefenseRcl;
+      }
+      if (action.rebuild !== undefined) {
+        plan.rebuild = action.rebuild;
+      }
+      if (action.buildDefense !== undefined) {
+        plan.buildDefense = action.buildDefense;
+      }
+      plan.updatedAt = currentTick;
+      return {
+        planRoom: action.room,
+        log:
+          `plan.config ${action.room} rebuild=${Boolean(plan.rebuild)} ` +
+          `buildDefense=${plan.buildDefense !== false} minDefenseRcl=${plan.minDefenseRcl ?? 4}`,
+      };
+    }
+
+    case "plan.clear": {
+      if (state.rooms[action.room]?.plan) {
+        delete state.rooms[action.room].plan;
+        return { clearPlanRoom: action.room, log: `plan.clear ${action.room} ok` };
+      }
+      return { clearPlanRoom: action.room, log: `plan.clear ${action.room} noop: no plan` };
+    }
   }
 }
 
@@ -242,7 +334,8 @@ export function processCommandBatch(
   state: CommandState,
   currentTick: number,
 ): CommandEffects {
-  const effects: CommandEffects = { scanRooms: [], ackedSeqs: [], logs: [] };
+  const effects: CommandEffects = { scanRooms: [], planRooms: [], ackedSeqs: [], logs: [] };
+  const planRoomSet = new Set<string>();
 
   const pending = batch.commands
     .filter((command) => command.seq > state.settings.lastAckSeq)
@@ -259,9 +352,16 @@ export function processCommandBatch(
     if (result.scanRoom) {
       effects.scanRooms.push(result.scanRoom);
     }
+    if (result.clearPlanRoom) {
+      planRoomSet.delete(result.clearPlanRoom);
+    }
+    if (result.planRoom) {
+      planRoomSet.add(result.planRoom);
+    }
     state.settings.lastAckSeq = command.seq;
   }
 
+  effects.planRooms.push(...planRoomSet);
   return effects;
 }
 
@@ -328,10 +428,14 @@ export function parseCommandInbox(raw: string | undefined): CommandBatch | null 
 /**
  * Consumes the CLI/agent command inbox for this tick.
  *
- * Every acknowledged command is echoed to the event log, and rooms requested
- * for a perimeter scan are handed to the injected `onDefenseScan` hook.
+ * Every acknowledged command is echoed to the event log, rooms requested for a
+ * perimeter scan are handed to the injected `onDefenseScan` hook, and rooms whose
+ * layout plan changed are handed to the injected `onPlanSync` hook.
  */
-export function processInboxCommands(onDefenseScan?: (room: string) => void): void {
+export function processInboxCommands(
+  onDefenseScan?: (room: string) => void,
+  onPlanSync?: (room: string) => void,
+): void {
   const batch = parseCommandInbox(RawMemory.segments[SEGMENTS.COMMAND_INBOX]);
   if (!batch) {
     return;
@@ -354,6 +458,13 @@ export function processInboxCommands(onDefenseScan?: (room: string) => void): vo
     telemetry.log("info", "defense", room, "perimeter scan requested from command inbox");
   }
 
+  for (const room of effects.planRooms) {
+    if (onPlanSync) {
+      onPlanSync(room);
+    }
+    telemetry.log("info", "economy", room, "layout sync requested from command inbox");
+  }
+
   telemetry.log(
     "info",
     "command",
@@ -374,6 +485,10 @@ const CONSOLE_HELP = `global.bot API
   bot.task.cancel(id)                       -> drop a manual task
   bot.defense.scan(room)                    -> rescan perimeter now
   bot.defense.config(room, opts)            -> tune innerCap / outerTargetHits / tower policy
+  bot.plan.status(room)                     -> tile counts + rebuild / defense flags
+  bot.plan.set(room, plannerJson, opts)     -> import a planner layout for a room
+  bot.plan.config(room, opts)               -> tune rebuild / buildDefense / minDefenseRcl
+  bot.plan.clear(room)                      -> drop the stored layout plan
   bot.config.set(key, value)                -> tune bucketReserve / snapshotInterval / statsInterval`;
 
 function listOperations(): OperationSummary[] {
@@ -459,6 +574,79 @@ function configureDefense(
   return result.log;
 }
 
+function planStatus(room: string): PlanConsoleStatus | PlanConsoleStatusMissing {
+  const state = ensureMemoryDefaults();
+  const plan = state.rooms[room]?.plan;
+  if (!plan) {
+    return { room, hasPlan: false };
+  }
+
+  const summary = summarizeRoomPlan(plan);
+  return {
+    room,
+    total: summary.total,
+    byType: summary.byType,
+    rebuild: Boolean(plan.rebuild),
+    buildDefense: plan.buildDefense !== false,
+    minDefenseRcl: plan.minDefenseRcl ?? 4,
+    updatedAt: plan.updatedAt,
+  };
+}
+
+function setPlan(
+  room: string,
+  raw: RawPlannerJson,
+  handlers: ConsoleHandlers,
+  opts: PlanConfigOptions = {},
+): string {
+  if (
+    opts.minDefenseRcl !== undefined &&
+    (!Number.isInteger(opts.minDefenseRcl) || opts.minDefenseRcl < 0 || opts.minDefenseRcl > 8)
+  ) {
+    return `plan.set ${room} rejected: invalid minDefenseRcl`;
+  }
+
+  const terrain =
+    typeof Game !== "undefined" && typeof Game.rooms?.[room]?.getTerrain === "function"
+      ? Game.rooms[room].getTerrain()
+      : undefined;
+  const wallMask = typeof TERRAIN_MASK_WALL === "number" ? TERRAIN_MASK_WALL : 1;
+
+  let plan: RoomPlan;
+  try {
+    plan = parseRoomPlannerJson(raw, {
+      ...opts,
+      updatedAt: Game.time,
+      isWallTile: terrain ? (x, y) => terrain.get(x, y) === wallMask : undefined,
+    });
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    telemetry.log("error", "command", room, `plan.set ${room} rejected: ${reason}`);
+    return `plan.set ${room} rejected: ${reason}`;
+  }
+
+  const state = ensureMemoryDefaults();
+  const result = applyCommandAction({ kind: "plan.set", room, plan }, state, Game.time);
+  telemetry.log("info", "command", room, result.log);
+  const detail = handlers.onPlanSync?.(room);
+  return detail ? `${result.log}: ${detail}` : result.log;
+}
+
+function configurePlan(room: string, handlers: ConsoleHandlers, opts: PlanConfigOptions = {}): string {
+  const state = ensureMemoryDefaults();
+  const result = applyCommandAction({ kind: "plan.config", room, ...opts }, state, Game.time);
+  telemetry.log("info", "command", room, result.log);
+  const detail = result.planRoom ? handlers.onPlanSync?.(room) : undefined;
+  return detail ? `${result.log}: ${detail}` : result.log;
+}
+
+function clearPlan(room: string): string {
+  const state = ensureMemoryDefaults();
+  const result = applyCommandAction({ kind: "plan.clear", room }, state, Game.time);
+  telemetry.log("info", "command", room, result.log);
+  return result.log;
+}
+
 function buildConsoleStatus(): unknown {
   const state = ensureMemoryDefaults();
   return {
@@ -500,6 +688,13 @@ export function registerConsoleApi(handlers: ConsoleHandlers = {}): void {
     defense: {
       scan: (room: string) => scanDefense(room, handlers),
       config: (room: string, opts: DefenseConfigOptions = {}) => configureDefense(room, opts, handlers),
+    },
+    plan: {
+      status: (room: string) => planStatus(room),
+      set: (room: string, raw: RawPlannerJson, opts?: PlanConfigOptions) =>
+        setPlan(room, raw, handlers, opts),
+      config: (room: string, opts?: PlanConfigOptions) => configurePlan(room, handlers, opts),
+      clear: (room: string) => clearPlan(room),
     },
     config: {
       set: (key: "bucketReserve" | "snapshotInterval" | "statsInterval", value: number) => {

@@ -9,6 +9,7 @@ import {
 } from "./control/CommandProcessor.ts";
 import { applyOperationsToColony, getOperationSummaries } from "./control/OperationManager.ts";
 import { planColony } from "./colony/ColonyPlanner.ts";
+import { syncRoomLayout } from "./colony/RoomLayoutPlanner.ts";
 import { planExpansionOperations, runExpansionCreeps } from "./colony/ExpansionManager.ts";
 import { processLinks } from "./colony/LinkController.ts";
 import { SpawnQueue, processColonySpawns } from "./colony/SpawnManager.ts";
@@ -20,6 +21,11 @@ import { TaskQueue } from "./tasks/TaskQueue.ts";
 import { collectBotStats } from "./telemetry/StatsCollector.ts";
 import { telemetry } from "./telemetry/TelemetryLogger.ts";
 import type { BotSnapshot, DefenseSnapshot, RoomSnapshot } from "./types/telemetry.ts";
+
+/** How often an owned room with a layout plan is re-synced (ticks). */
+const LAYOUT_SYNC_INTERVAL = 20;
+/** Rebuilds prune aggressively, so they are re-synced far more often. */
+const REBUILD_SYNC_INTERVAL = 5;
 
 const kernel = new Kernel(typeof Game !== "undefined" ? Game.time : 0);
 const taskQueue = new TaskQueue();
@@ -131,6 +137,39 @@ function buildBotSnapshot(intels: readonly TickRoomIntel[]): BotSnapshot {
   };
 }
 
+/**
+ * Applies a stored layout plan to a room that is currently visible and owned.
+ *
+ * Returns a one-line summary so the console can echo it straight back to the
+ * player, and only emits an event-log line when the sync actually changed the
+ * room, keeping the steady state silent.
+ */
+function syncVisibleRoomLayout(roomName: string, tick: number): string {
+  const room = Game.rooms[roomName];
+  if (!room?.controller?.my) {
+    return `room ${roomName} not owned/visible`;
+  }
+  if (!room.memory.plan) {
+    return `room ${roomName} has no plan`;
+  }
+
+  const report = syncRoomLayout(room, room.memory.plan, tick);
+  if (report.placed > 0 || report.prunedStructures > 0 || report.prunedSites > 0) {
+    telemetry.log(
+      "info",
+      "economy",
+      roomName,
+      `layout sync placed=${report.placed} prunedStructures=${report.prunedStructures} ` +
+        `prunedSites=${report.prunedSites} rebuildComplete=${report.rebuildCompleted}`,
+    );
+  }
+
+  return (
+    `synced ${roomName}: placed=${report.placed} ` +
+    `prunedStructures=${report.prunedStructures} prunedSites=${report.prunedSites}`
+  );
+}
+
 let latestIntels: TickRoomIntel[] = [];
 
 kernel.register("snapshot", 1, 0, 0, () => {
@@ -171,6 +210,10 @@ export function loop(): void {
   try {
     ensureMemoryDefaults();
 
+    // Rooms whose plan was already synced because a command asked for it; the
+    // periodic pass below must not duplicate that work in the same tick.
+    const syncedPlanRooms = new Set<string>();
+
     registerConsoleApi({
       onDefenseScan: (roomName: string) => {
         const room = Game.rooms[roomName];
@@ -183,17 +226,24 @@ export function loop(): void {
           `border=${result.borderPacked.length} intact=${result.intact}`
         );
       },
+      onPlanSync: (roomName: string) => syncVisibleRoomLayout(roomName, Game.time),
       getStatus: () => buildBotSnapshot(latestIntels),
     });
 
-    processInboxCommands((roomName) => {
-      const room = Game.rooms[roomName];
-      if (room) {
-        scanRoomPerimeter(room);
-      } else {
-        telemetry.log("warn", "defense", roomName, "cannot scan perimeter: room not visible");
-      }
-    });
+    processInboxCommands(
+      (roomName) => {
+        const room = Game.rooms[roomName];
+        if (room) {
+          scanRoomPerimeter(room);
+        } else {
+          telemetry.log("warn", "defense", roomName, "cannot scan perimeter: room not visible");
+        }
+      },
+      (roomName) => {
+        syncedPlanRooms.add(roomName);
+        syncVisibleRoomLayout(roomName, Game.time);
+      },
+    );
 
     cleanDeadCreepMemory();
 
@@ -227,6 +277,15 @@ export function loop(): void {
       );
 
       planColony(intel, taskQueue, spawnQueue, Game.time, directives);
+
+      // Periodic layout sync: rebuilds advance quickly, plain plans only need
+      // a new site every so often.
+      if (room.memory.plan && !syncedPlanRooms.has(room.name)) {
+        const interval = room.memory.plan.rebuild ? REBUILD_SYNC_INTERVAL : LAYOUT_SYNC_INTERVAL;
+        if (Game.time % interval === 0) {
+          syncVisibleRoomLayout(room.name, Game.time);
+        }
+      }
     }
 
     planExpansionOperations(operationsMap, allRooms, spawnQueue, Game.time, intelMap, busyTerminals);

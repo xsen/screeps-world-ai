@@ -1,5 +1,6 @@
 import type { OperationParams, OperationStatus, OperationType } from "./operation.ts";
 import type { TaskDescriptor } from "./task.ts";
+import type { RoomPlan } from "./plan.ts";
 
 export type CommandAction =
   | {
@@ -28,6 +29,22 @@ export type CommandAction =
       kind: "config.set";
       key: "bucketReserve" | "snapshotInterval" | "statsInterval";
       value: number;
+    }
+  | {
+      kind: "plan.set";
+      room: string;
+      plan: RoomPlan;
+    }
+  | {
+      kind: "plan.config";
+      room: string;
+      rebuild?: boolean;
+      buildDefense?: boolean;
+      minDefenseRcl?: number;
+    }
+  | {
+      kind: "plan.clear";
+      room: string;
     };
 
 export interface CommandEnvelope {

@@ -5,6 +5,10 @@
  * decodes bundled `line:col` stack frames offline using the local Vite sourcemap,
  * which keeps the in-game CPU cost of error reporting at zero.
  */
+// RoomLayoutPlanner is game-facing code, so the scripts tsconfig needs the Screeps
+// ambient types once this CLI pulls the planner into its program.
+/// <reference types="screeps" />
+
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -16,6 +20,8 @@ import { SourceMapConsumer } from "source-map";
 import { config as loadEnv } from "dotenv";
 
 import { SEGMENTS } from "../src/constants/segments.ts";
+import { parseRoomPlannerJson, summarizeRoomPlan } from "../src/colony/RoomLayoutPlanner.ts";
+import type { PlanStructureType, RawPlannerJson, RoomPlan } from "../src/types/plan.ts";
 import type {
   BotSnapshot,
   BotStats,
@@ -142,6 +148,132 @@ export function mapStacksWithSourceMap(stacks: readonly string[], mapJson: strin
 export async function mapStackWithSourceMap(stack: string, mapJson: string): Promise<string> {
   const [mapped] = await mapStacksWithSourceMap([stack], mapJson);
   return mapped ?? stack;
+}
+
+/* ---------------------------------------------------------------------------
+ * Room plan payloads (pure: unit-tested, no network access required)
+ * --------------------------------------------------------------------------- */
+
+/** Tuning knobs a `plan` subcommand can pass through to the persisted plan. */
+export interface PlanCliOptions {
+  room?: string;
+  rebuild?: boolean;
+  buildDefense?: boolean;
+  minDefenseRcl?: number;
+}
+
+/** Everything `plan apply` needs: validated plan, its summary, and the command to push. */
+export interface PlanApplyPayload {
+  room: string;
+  plan: RoomPlan;
+  summary: { total: number; byType: Partial<Record<PlanStructureType, number>> };
+  action: Extract<CommandAction, { kind: "plan.set" }>;
+}
+
+/**
+ * Turns a `screeps-room-planner` JSON export into a `plan.set` command payload.
+ *
+ * Pure: it never touches the file system or the network, so Vitest can cover
+ * validation, room resolution, and flag forwarding. Unknown top-level keys such as
+ * `roomFeatures` are dropped because only `buildings` is packed into the plan.
+ */
+export function buildPlanApplyPayload(rawJson: string, opts: PlanCliOptions = {}): PlanApplyPayload {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch (err) {
+    throw new Error(`planner file is not valid JSON: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("planner JSON must be a JSON object");
+  }
+
+  const raw = parsed as RawPlannerJson;
+  const rawName = typeof raw.name === "string" ? raw.name.trim() : "";
+  const room = opts.room !== undefined && opts.room.trim().length > 0 ? opts.room.trim() : rawName;
+  if (room.length === 0) {
+    throw new Error("planner JSON has no 'name'; pass --room <name> to choose the target room");
+  }
+
+  const plan = parseRoomPlannerJson(raw, {
+    rebuild: opts.rebuild,
+    buildDefense: opts.buildDefense,
+    minDefenseRcl: opts.minDefenseRcl,
+  });
+
+  return {
+    room,
+    plan,
+    summary: summarizeRoomPlan(plan),
+    action: { kind: "plan.set", room, plan },
+  };
+}
+
+/**
+ * Maps the `plan` subcommand flags onto persisted plan options.
+ *
+ * Negated flags are explicit option keys (`--no-rebuild`, `--no-defense`) rather
+ * than parsed prefixes, and a flag plus its negation is rejected instead of
+ * silently resolving to whichever was read last.
+ */
+export function resolvePlanFlags(values: Record<string, unknown>): PlanCliOptions {
+  const opts: PlanCliOptions = {};
+
+  if (hasFlag(values, "rebuild") && hasFlag(values, "no-rebuild")) {
+    throw new Error("conflicting flags: use only one of --rebuild / --no-rebuild");
+  }
+  if (hasFlag(values, "rebuild")) opts.rebuild = true;
+  if (hasFlag(values, "no-rebuild")) opts.rebuild = false;
+
+  if (hasFlag(values, "defense") && hasFlag(values, "no-defense")) {
+    throw new Error("conflicting flags: use only one of --defense / --no-defense");
+  }
+  if (hasFlag(values, "defense")) opts.buildDefense = true;
+  if (hasFlag(values, "no-defense")) opts.buildDefense = false;
+
+  const minDefenseRclText =
+    typeof values["min-defense-rcl"] === "number" ? String(values["min-defense-rcl"]) : flagValue(values, "min-defense-rcl");
+  if (minDefenseRclText !== undefined) {
+    if (!/^\d+$/.test(minDefenseRclText.trim())) {
+      throw new Error(`--min-defense-rcl must be an integer between 0 and 8 (got '${minDefenseRclText}')`);
+    }
+    const minDefenseRcl = Number(minDefenseRclText);
+    if (minDefenseRcl > 8) {
+      throw new Error(`--min-defense-rcl must be between 0 and 8 (got '${minDefenseRclText}')`);
+    }
+    opts.minDefenseRcl = minDefenseRcl;
+  }
+
+  return opts;
+}
+
+/** Reads a planner export from disk, failing with a CLI-friendly message. */
+function readPlanFile(file: string | undefined): string {
+  if (!file) {
+    throw new Error("usage: plan check|apply <file> [--room <name>] [--rebuild] [--no-defense] [--min-defense-rcl <n>]");
+  }
+  if (!fs.existsSync(file)) {
+    throw new Error(`planner file not found: ${file}`);
+  }
+  return fs.readFileSync(file, "utf-8");
+}
+
+/** Combines the `--room` override with the parsed plan tuning flags. */
+function planOptions(values: Record<string, unknown>): PlanCliOptions {
+  const room = flagValue(values, "room");
+  return { ...(room !== undefined ? { room } : {}), ...resolvePlanFlags(values) };
+}
+
+/** One-line plan summary shared by `plan check` and `plan apply`. */
+function formatPlanSummary(payload: PlanApplyPayload): string {
+  const types = Object.entries(payload.summary.byType)
+    .map(([type, count]) => `${type}=${count}`)
+    .join(" ");
+  return (
+    `plan ok room=${payload.room} total=${payload.summary.total} ` +
+    `rebuild=${payload.plan.rebuild === true} types=${types.length > 0 ? types : "none"}`
+  );
 }
 
 /* ---------------------------------------------------------------------------
@@ -668,6 +800,10 @@ const USAGE = `screeps-world-ai CLI
 Usage: npm run cli -- <command> [flags]
 
 Commands
+  plan check <file> [--room R] [--rebuild|--no-rebuild] [--defense|--no-defense] [--min-defense-rcl N]   offline
+  plan apply <file> [--room R] [--rebuild|--no-rebuild] [--defense|--no-defense] [--min-defense-rcl N]
+  plan config <room> [--rebuild|--no-rebuild] [--defense|--no-defense] [--min-defense-rcl N]
+  plan clear <room>
   status [--json]
   logs [--errors] [--room R] [--cat C] [--ticks N] [--limit N] [--json]
   op list | op add <type> <room> [note] [--params '<json>'] | op pause|resume|cancel <id>
@@ -677,6 +813,10 @@ Commands
   watch [--errors] [--interval MS]
 
 Flags
+  --room <name>    room override for plan check/apply (default: planner JSON 'name')
+  --rebuild        prune structures and sites absent from the plan
+  --no-defense     never place constructedWall / rampart sites from the plan
+  --min-defense-rcl N  lowest RCL that unlocks wall/rampart placement (0..8)
   --ptr            target the PTR branch
   --shard <name>   shard to query (default: shard3)
   --json           machine-readable output
@@ -717,6 +857,11 @@ async function main(): Promise<void> {
       limit: { type: "string" },
       interval: { type: "string" },
       params: { type: "string" },
+      rebuild: { type: "boolean" },
+      "no-rebuild": { type: "boolean" },
+      defense: { type: "boolean" },
+      "no-defense": { type: "boolean" },
+      "min-defense-rcl": { type: "string" },
     },
   });
 
@@ -725,6 +870,14 @@ async function main(): Promise<void> {
 
   if (hasFlag(values, "help") || !command) {
     console.log(USAGE);
+    return;
+  }
+
+  // `plan check` validates a planner export entirely offline, so it runs before
+  // the token requirement: a layout can be verified without any credentials.
+  if (command === "plan" && (rest[0] ?? "") === "check") {
+    const payload = buildPlanApplyPayload(readPlanFile(rest[1]), planOptions(values));
+    console.log(formatPlanSummary(payload));
     return;
   }
 
@@ -770,6 +923,48 @@ async function main(): Promise<void> {
     case "defense": {
       await commandDefense(target, rest[0] ?? "", rest.slice(1), hasFlag(values, "console"));
       return;
+    }
+
+    case "plan": {
+      const verb = rest[0] ?? "";
+      const opts = resolvePlanFlags(values);
+
+      if (verb === "apply") {
+        const payload = buildPlanApplyPayload(readPlanFile(rest[1]), planOptions(values));
+        console.log(formatPlanSummary(payload));
+        await pushCommand(target, payload.action);
+        return;
+      }
+
+      if (verb === "config") {
+        const [room] = rest.slice(1);
+        if (!room) {
+          throw new Error(
+            "usage: plan config <room> [--rebuild|--no-rebuild] [--defense|--no-defense] [--min-defense-rcl <n>]",
+          );
+        }
+        if (Object.keys(opts).length === 0) {
+          throw new Error(
+            "plan config needs at least one of --rebuild/--no-rebuild, --defense/--no-defense, --min-defense-rcl <n>",
+          );
+        }
+        const tuning: Pick<PlanCliOptions, "rebuild" | "buildDefense" | "minDefenseRcl"> = opts;
+        await pushCommand(target, { kind: "plan.config", room, ...tuning } satisfies CommandAction);
+        return;
+      }
+
+      if (verb === "clear") {
+        const [room] = rest.slice(1);
+        if (!room) {
+          throw new Error("usage: plan clear <room>");
+        }
+        await pushCommand(target, { kind: "plan.clear", room } satisfies CommandAction);
+        return;
+      }
+
+      throw new Error(
+        "usage: plan check|apply <file> | plan config <room> [flags] | plan clear <room>",
+      );
     }
 
     case "exec": {
