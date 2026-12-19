@@ -24,10 +24,13 @@ const BRIDGE_AMOUNT = 15_000;
 const BRIDGE_TERMINAL_SOURCE = 25_000;
 /** Target terminal must be able to receive this much without overflowing. */
 const BRIDGE_TERMINAL_SPACE = 15_000;
-/** A pioneer upgrades instead of building when a downgrade is that close. */
+/** Target RCL at which a colony is considered mature enough to keep expanding without pioneers. */
+const CRITICAL_RAMPART_HITS = 5_000;
 const DOWNGRADE_GUARD = 3_000;
 /** A target colony is self-sufficient once it can afford a real body. */
 const MIN_TARGET_CAPACITY = 800;
+/** Default cumulative energy goal for a `supply_energy` operation. */
+const DEFAULT_SUPPLY_TARGET_ENERGY = 100_000;
 
 /** Roles this module knows how to spawn, travel and run. */
 type ExpansionRole = "claimer" | "pioneer" | "courier";
@@ -115,6 +118,8 @@ export interface ExpansionNeedInput {
   targetEnergyCapacity: number;
   targetHasStorage: boolean;
   targetStorageEnergy: number;
+  /** True when the target has at least one container with free capacity. */
+  targetHasContainerSpace?: boolean;
   donorStorageEnergy: number;
 }
 
@@ -149,14 +154,73 @@ export function computeExpansionNeeds(input: ExpansionNeedInput): ExpansionNeeds
     input.targetEnergyCapacity < MIN_TARGET_CAPACITY;
   const desiredPioneers = needsPioneers ? (input.op.params.pioneerCount ?? 2) : 0;
 
+  const hasReceiver = input.targetHasStorage
+    ? input.targetStorageEnergy < TARGET_STORAGE_GOAL
+    : Boolean(input.targetHasContainerSpace);
+  const minDonor = input.op.params.minDonorStorage ?? DONOR_STORAGE_RESERVE;
   const needsCouriers =
     input.targetOwned &&
-    input.targetHasStorage &&
-    input.targetStorageEnergy < TARGET_STORAGE_GOAL &&
-    input.donorStorageEnergy > DONOR_STORAGE_RESERVE;
-  const desiredCouriers = needsCouriers ? (input.op.params.courierCount ?? 1) : 0;
+    hasReceiver &&
+    input.donorStorageEnergy > minDonor;
+  const defaultCouriers =
+    input.targetHasStorage && input.donorStorageEnergy >= minDonor + 150_000 ? 2 : 1;
+  const desiredCouriers = needsCouriers ? (input.op.params.courierCount ?? defaultCouriers) : 0;
 
   return { completed: false, desiredClaimers, desiredPioneers, desiredCouriers };
+}
+
+/**
+ * How much energy a `supply_energy` operation still wants and how many couriers
+ * it should have out right now.
+ *
+ * A storage target is judged by its live stock; a room without storage is
+ * judged by the cumulative `deliveredEnergy` counter, since containers drain
+ * back into the room's economy and cannot be measured directly.
+ */
+export interface SupplyNeedInput {
+  op: OperationRecord;
+  targetVisible: boolean;
+  targetOwned: boolean;
+  targetHasStorage: boolean;
+  targetStorageEnergy: number;
+  targetHasContainerSpace: boolean;
+  donorStorageEnergy: number;
+}
+
+/** Staffing decision for a `supply_energy` operation on this tick. */
+export interface SupplyNeeds {
+  completed: boolean;
+  desiredCouriers: number;
+}
+
+/** Pure evaluator for `supply_energy`: done when the goal is reached, couriers otherwise. */
+export function computeSupplyNeeds(input: SupplyNeedInput): SupplyNeeds {
+  const goal = input.op.params.targetEnergy ?? DEFAULT_SUPPLY_TARGET_ENERGY;
+  const minDonor = input.op.params.minDonorStorage ?? DONOR_STORAGE_RESERVE;
+  const delivered = input.op.params.deliveredEnergy ?? 0;
+
+  const completed = input.targetHasStorage
+    ? input.targetStorageEnergy >= goal
+    : delivered >= goal;
+  if (completed) {
+    return { completed: true, desiredCouriers: 0 };
+  }
+
+  const hasReceiver = input.targetHasStorage || input.targetHasContainerSpace;
+  const needsCouriers = input.targetOwned && hasReceiver && input.donorStorageEnergy > minDonor;
+
+  return { completed: false, desiredCouriers: needsCouriers ? (input.op.params.courierCount ?? 1) : 0 };
+}
+
+/** True when the room has at least one container with free energy capacity. */
+function hasContainerFreeSpace(room: Room | undefined, intel?: TickRoomIntel): boolean {
+  const containers =
+    intel?.containers ??
+    (room?.find(FIND_STRUCTURES).filter(
+      (structure): structure is StructureContainer => structure.structureType === STRUCTURE_CONTAINER,
+    ) ??
+    []);
+  return containers.some((container) => (container.store.getFreeCapacity(RESOURCE_ENERGY) ?? 0) > 0);
 }
 
 /**
@@ -244,6 +308,44 @@ function clearExpansionRequests(spawnQueue: SpawnQueue, op: OperationRecord): vo
   }
 }
 
+function enqueueExpeditionCreep(
+  spawnQueue: SpawnQueue,
+  op: OperationRecord,
+  donorRoom: string,
+  capacity: number,
+  role: ExpansionRole,
+  desired: number,
+  currentCount: number,
+): void {
+  const reqId = `${op.room}:expand:${op.id}:${role}`;
+  const body =
+    role === "claimer"
+      ? buildClaimerBody(capacity)
+      : role === "pioneer"
+        ? buildPioneerBody(capacity)
+        : buildCourierBody(capacity);
+
+  if (currentCount >= desired || body.length === 0 || calcBodyCost(body) > capacity) {
+    spawnQueue.remove(reqId);
+    return;
+  }
+
+  spawnQueue.enqueue({
+    id: reqId,
+    colony: donorRoom,
+    role,
+    priority: role === "courier" ? Priority.REMOTE : Priority.BUILD - 5,
+    body,
+    memory: {
+      targetRoom: op.room,
+      donorRoom,
+      waypoints: op.params.waypoints,
+      waypointIdx: 0,
+      expandOpId: op.id,
+    },
+  });
+}
+
 export function planExpansionOperations(
   operations: Record<string, OperationRecord>,
   allRooms: readonly Room[],
@@ -253,9 +355,10 @@ export function planExpansionOperations(
   busyTerminals?: Set<string>,
 ): void {
   const ownedRooms = allRooms.filter((room) => room.controller?.my);
+  const candidates = ownedRooms.map((room) => donorCandidate(room, intels?.get(room.name)?.spawns));
 
   for (const op of Object.values(operations)) {
-    if (op.type !== "expand_room") {
+    if (op.type !== "expand_room" && op.type !== "supply_energy") {
       continue;
     }
     if (op.status !== "active") {
@@ -263,9 +366,55 @@ export function planExpansionOperations(
       continue;
     }
 
-    const candidates = ownedRooms.map((room) => donorCandidate(room, intels?.get(room.name)?.spawns));
-    const donorRoom = pickDonorRoom(op.room, candidates, op.params.donorRoom);
     const target = Game.rooms[op.room];
+
+    if (op.type === "supply_energy") {
+      const supplyDonorRoom = pickDonorRoom(op.room, candidates, op.params.donorRoom);
+      const supplyDonor = ownedRooms.find((room) => room.name === supplyDonorRoom);
+      const needs = computeSupplyNeeds({
+        op,
+        targetVisible: target !== undefined,
+        targetOwned: Boolean(target?.controller?.my),
+        targetHasStorage: Boolean(target?.storage?.my),
+        targetStorageEnergy: target?.storage?.my ? (target.storage.store[RESOURCE_ENERGY] ?? 0) : 0,
+        targetHasContainerSpace: hasContainerFreeSpace(target, target ? intels?.get(target.name) : undefined),
+        donorStorageEnergy: supplyDonor?.storage?.my ? (supplyDonor.storage.store[RESOURCE_ENERGY] ?? 0) : 0,
+      });
+
+      if (needs.completed) {
+        op.status = "completed";
+        op.updatedAt = tick;
+        clearExpansionRequests(spawnQueue, op);
+        telemetry.log(
+          "info",
+          "op",
+          op.room,
+          `supply_energy done delivered=${op.params.deliveredEnergy ?? 0}/${op.params.targetEnergy ?? DEFAULT_SUPPLY_TARGET_ENERGY}`,
+        );
+        continue;
+      }
+
+      if (supplyDonorRoom !== undefined) {
+        const supplyCapacity = supplyDonor?.energyCapacityAvailable ?? 0;
+        const supplyCrew = countExpansionCrew(op);
+        enqueueExpeditionCreep(
+          spawnQueue,
+          op,
+          supplyDonorRoom,
+          supplyCapacity,
+          "courier",
+          needs.desiredCouriers,
+          supplyCrew.courier,
+        );
+      } else {
+        clearExpansionRequests(spawnQueue, op);
+      }
+
+      bridgeTerminals(supplyDonor, target, op, busyTerminals);
+      continue;
+    }
+
+    const donorRoom = pickDonorRoom(op.room, candidates, op.params.donorRoom);
     const donor = ownedRooms.find((room) => room.name === donorRoom);
 
     const needs = computeExpansionNeeds({
@@ -277,6 +426,7 @@ export function planExpansionOperations(
       targetEnergyCapacity: target?.energyCapacityAvailable ?? 0,
       targetHasStorage: Boolean(target?.storage?.my),
       targetStorageEnergy: target?.storage?.my ? (target.storage.store[RESOURCE_ENERGY] ?? 0) : 0,
+      targetHasContainerSpace: hasContainerFreeSpace(target, target ? intels?.get(target.name) : undefined),
       donorStorageEnergy: donor?.storage?.my ? (donor.storage.store[RESOURCE_ENERGY] ?? 0) : 0,
     });
 
@@ -300,42 +450,14 @@ export function planExpansionOperations(
 
     const capacity = donor?.energyCapacityAvailable ?? 0;
     const crew = countExpansionCrew(op);
-    const bodies: readonly ExpansionRole[] = ["claimer", "pioneer", "courier"];
+    const desiredByRole: Record<ExpansionRole, number> = {
+      claimer: needs.desiredClaimers,
+      pioneer: needs.desiredPioneers,
+      courier: needs.desiredCouriers,
+    };
 
-    for (const role of bodies) {
-      const desired =
-        role === "claimer"
-          ? needs.desiredClaimers
-          : role === "pioneer"
-            ? needs.desiredPioneers
-            : needs.desiredCouriers;
-      const reqId = `${op.room}:expand:${op.id}:${role}`;
-      const body =
-        role === "claimer"
-          ? buildClaimerBody(capacity)
-          : role === "pioneer"
-            ? buildPioneerBody(capacity)
-            : buildCourierBody(capacity);
-
-      if (crew[role] >= desired || body.length === 0 || calcBodyCost(body) > capacity) {
-        spawnQueue.remove(reqId);
-        continue;
-      }
-
-      spawnQueue.enqueue({
-        id: reqId,
-        colony: donorRoom,
-        role,
-        priority: role === "courier" ? Priority.REMOTE : Priority.BUILD - 5,
-        body,
-        memory: {
-          targetRoom: op.room,
-          donorRoom,
-          waypoints: op.params.waypoints,
-          waypointIdx: 0,
-          expandOpId: op.id,
-        },
-      });
+    for (const role of EXPANSION_ROLES) {
+      enqueueExpeditionCreep(spawnQueue, op, donorRoom, capacity, role, desiredByRole[role], crew[role]);
     }
 
     bridgeTerminals(donor, target, op, busyTerminals);
@@ -414,10 +536,15 @@ function bridgeTerminals(
   if (targetStorage === undefined || !targetStorage.my) {
     return;
   }
-  if ((targetStorage.store[RESOURCE_ENERGY] ?? 0) >= TARGET_STORAGE_GOAL) {
+  const ceiling =
+    op.type === "supply_energy"
+      ? (op.params.targetEnergy ?? DEFAULT_SUPPLY_TARGET_ENERGY)
+      : TARGET_STORAGE_GOAL;
+  const minDonor = op.params.minDonorStorage ?? DONOR_STORAGE_RESERVE;
+  if ((targetStorage.store[RESOURCE_ENERGY] ?? 0) >= ceiling) {
     return;
   }
-  if ((donor.storage?.store[RESOURCE_ENERGY] ?? 0) <= DONOR_STORAGE_RESERVE) {
+  if ((donor.storage?.store[RESOURCE_ENERGY] ?? 0) <= minDonor) {
     return;
   }
   const staged = donorTerminal.store[RESOURCE_ENERGY] ?? 0;
@@ -440,6 +567,10 @@ function bridgeTerminals(
 
   if (donorTerminal.send(RESOURCE_ENERGY, amount, targetTerminal.room.name) === OK) {
     busyTerminals?.add(donor.name);
+    if (op.type === "supply_energy") {
+      op.params.deliveredEnergy = (op.params.deliveredEnergy ?? 0) + amount;
+      op.updatedAt = Game.time;
+    }
     telemetry.log("info", "op", op.room, `terminal bridge ${amount} from ${donorTerminal.room.name}`);
   }
 }
@@ -474,7 +605,7 @@ export function runExpansionCreeps(
     const targetRoom = creep.memory.targetRoom;
 
     if (role === "courier") {
-      runCourier(creep);
+      runCourier(creep, op);
       continue;
     }
 
@@ -611,9 +742,21 @@ function performPioneerWork(creep: Creep, intel: TickRoomIntel): void {
     return;
   }
 
-  const site = pickConstructionSite(intel.constructionSites.filter((s) => s.my));
+  const site = selectPioneerConstructionSite(
+    intel.constructionSites.filter((s) => s.my),
+    room.controller?.level ?? 0,
+  );
   if (site !== undefined) {
     serviceTarget(creep, site, (target) => creep.build(target), 3);
+    return;
+  }
+
+  const emergencyRampart = nearestObject(
+    creep.pos,
+    intel.ramparts.filter((r) => r.hits < CRITICAL_RAMPART_HITS),
+  );
+  if (emergencyRampart !== undefined) {
+    serviceTarget(creep, emergencyRampart, (target) => creep.repair(target), 3);
     return;
   }
 
@@ -631,6 +774,24 @@ function performPioneerWork(creep: Creep, intel: TickRoomIntel): void {
   if (controller !== null && controller !== undefined) {
     serviceTarget(creep, controller, (target) => creep.upgradeController(target), 3);
   }
+}
+
+/**
+ * Chooses the construction site a pioneer should build at `rcl`.
+ *
+ * Road sites are filtered out below RCL 4: in a young room the crew is better
+ * spent on the spawn, extensions and the defensive ring, and a half-paved road
+ * just burns energy while the economy starves. `pickConstructionSite` then applies
+ * the usual priority order to what is left.
+ */
+export function selectPioneerConstructionSite(
+  sites: readonly ConstructionSite[],
+  rcl: number,
+): ConstructionSite | undefined {
+  const candidates = sites.filter(
+    (site) => site.my !== false && (rcl >= 4 || site.structureType !== STRUCTURE_ROAD),
+  );
+  return pickConstructionSite(candidates);
 }
 
 /**
@@ -693,7 +854,7 @@ function serviceTarget<T extends RoomObject>(
  * The donor's storage is only drained while it stays above its own working
  * reserve, so the expansion cannot starve the colony that funds it.
  */
-function runCourier(creep: Creep): void {
+function runCourier(creep: Creep, op: OperationRecord): void {
   const targetRoom = creep.memory.targetRoom;
   const donorRoom = creep.memory.donorRoom;
   if (targetRoom === undefined) {
@@ -729,10 +890,11 @@ function runCourier(creep: Creep): void {
       return;
     }
 
+    const donorReserve = op.params.minDonorStorage ?? DONOR_STORAGE_RESERVE;
     const storage = room.storage;
     const storageEnergy = storage?.my ? (storage.store[RESOURCE_ENERGY] ?? 0) : 0;
-    if (storage !== null && storage !== undefined && storage.my && storageEnergy > 50_000) {
-      const withdrawAmount = Math.min(creep.store.getFreeCapacity(RESOURCE_ENERGY), storageEnergy - 50_000);
+    if (storage !== null && storage !== undefined && storage.my && storageEnergy > donorReserve) {
+      const withdrawAmount = Math.min(creep.store.getFreeCapacity(RESOURCE_ENERGY), storageEnergy - donorReserve);
       drawFrom(creep, storage, withdrawAmount);
       return;
     }
@@ -741,12 +903,8 @@ function runCourier(creep: Creep): void {
       drawFrom(creep, terminal);
       return;
     }
-    // Keep donor storage reserve intact; never draw storage down to zero.
-    const acquired = acquireEnergy(creep, roomIntel.get(room), {
-      storageReserve: 50_000,
-      allowHarvestFallback: false,
-    });
-    if (!acquired && used > 0) {
+    // Never drain donor containers when storage is at/below its reserve; ship partial load or wait.
+    if (used > 0) {
       creep.memory.working = true;
       creep.memory.waypointIdx = 0;
     }
@@ -765,28 +923,32 @@ function runCourier(creep: Creep): void {
 
   const storage = room.storage;
   if (storage !== null && storage !== undefined && storage.my && storage.store.getFreeCapacity(RESOURCE_ENERGY) > 0) {
-    depositTo(creep, storage);
+    depositTo(creep, storage, op);
     return;
   }
   const terminal = room.terminal;
   if (terminal !== null && terminal !== undefined && terminal.my && terminal.store.getFreeCapacity(RESOURCE_ENERGY) > 0) {
-    depositTo(creep, terminal);
+    depositTo(creep, terminal, op);
     return;
   }
 
   const intel = roomIntel.get(room);
+  // Anchor on the controller (or spawn, or the creep itself) so couriers fill the
+  // base-side container first instead of a far mineral corner.
   const container = nearestObject(
-    creep.pos,
+    room.controller?.pos ?? intel.spawns[0]?.pos ?? creep.pos,
     intel.containers.filter((c) => c.store.getFreeCapacity(RESOURCE_ENERGY) > 0),
   );
   if (container !== undefined) {
-    depositTo(creep, container);
+    depositTo(creep, container, op);
     return;
   }
 
-  const spawner = intel.spawns.find((spawn) => spawn.store.getFreeCapacity(RESOURCE_ENERGY) > 0);
+  const spawner = [...intel.spawns, ...intel.extensions, ...intel.towers].find(
+    (s) => s.store.getFreeCapacity(RESOURCE_ENERGY) > 0,
+  );
   if (spawner !== undefined) {
-    depositTo(creep, spawner);
+    depositTo(creep, spawner, op);
   }
 }
 
@@ -799,11 +961,26 @@ function drawFrom(creep: Creep, target: Structure, amount?: number): void {
   }
 }
 
-/** Transfers carried energy into a store, walking to it when out of reach. */
-function depositTo(creep: Creep, target: Structure): void {
-  if (creep.pos.isNearTo(target)) {
-    creep.transfer(target, RESOURCE_ENERGY);
-  } else {
+/**
+ * Transfers carried energy into a store, walking to it when out of reach.
+ * Returns the amount actually transferred, feeding the `supply_energy` progress
+ * counter when this creep is couriering for a supply operation.
+ */
+function depositTo(creep: Creep, target: Structure, op?: OperationRecord): number {
+  if (!creep.pos.isNearTo(target)) {
     moveCreep(creep, target, { range: 1 });
+    return 0;
   }
+  const transferred = Math.min(
+    creep.store[RESOURCE_ENERGY],
+    (target as Structure & { store: Store<RESOURCE_ENERGY, boolean> }).store.getFreeCapacity(RESOURCE_ENERGY) ?? 0,
+  );
+  if (creep.transfer(target, RESOURCE_ENERGY) === OK) {
+    if (transferred > 0 && op !== undefined && op.type === "supply_energy") {
+      op.params.deliveredEnergy = (op.params.deliveredEnergy ?? 0) + transferred;
+      op.updatedAt = Game.time;
+    }
+    return transferred;
+  }
+  return 0;
 }

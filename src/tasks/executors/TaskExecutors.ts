@@ -345,6 +345,19 @@ function executeUpgrade(creep: Creep, intel: TickRoomIntel): TaskTickResult {
     return "executing";
   }
 
+  if (
+    controller.sign &&
+    controller.sign.text.length > 0 &&
+    controller.sign.username !== creep.owner.username
+  ) {
+    if (creep.pos.isNearTo(controller.pos)) {
+      creep.signController(controller, "");
+    } else {
+      moveCreep(creep, controller.pos, { range: 1 });
+      return "executing";
+    }
+  }
+
   const code = creep.upgradeController(controller);
   if (code === OK || code === ERR_NOT_ENOUGH_RESOURCES) {
     return "executing";

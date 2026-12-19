@@ -251,6 +251,22 @@ describe("applyOperationsToColony", () => {
     const paused = { ...active, status: "paused" as const };
     expect(applyOperationsToColony([paused], "E2S37", { hostilesCount: 0 }, queue, 301).drainTerminal).toBeUndefined();
   });
+
+  it("sets drainTerminal directive while an active supply_energy operation targets the room", () => {
+    const queue = new TaskQueue();
+    const active = makeOp({ id: "op-supply", type: "supply_energy", room: "E2S37" });
+    expect(
+      applyOperationsToColony([active], "E2S37", { hostilesCount: 0 }, queue, 300).drainTerminal,
+    ).toBe(true);
+    expect(
+      applyOperationsToColony([active], "E1S37", { hostilesCount: 0 }, queue, 300).drainTerminal,
+    ).toBeUndefined();
+
+    const paused = { ...active, status: "paused" as const };
+    expect(
+      applyOperationsToColony([paused], "E2S37", { hostilesCount: 0 }, queue, 301).drainTerminal,
+    ).toBeUndefined();
+  });
 });
 
 describe("getOperationSummaries", () => {
@@ -268,5 +284,19 @@ describe("getOperationSummaries", () => {
         note: "hold line",
       },
     ]);
+  });
+
+  it("appends delivered progress to supply_energy summaries", () => {
+    const summaries = getOperationSummaries({
+      a: makeOp({
+        id: "a",
+        type: "supply_energy",
+        room: "E2S37",
+        params: { targetEnergy: 150_000, deliveredEnergy: 60_000 },
+      }),
+      b: makeOp({ id: "b", type: "supply_energy", room: "E2S38" }),
+    });
+    expect(summaries[0]?.note).toBe("delivered=60000/150000");
+    expect(summaries[1]?.note).toBe("delivered=0/100000");
   });
 });

@@ -74,6 +74,23 @@ describe("BodyBuilder", () => {
     expect(large.filter((p) => p === "work").length).toBe(5);
   });
 
+  it("spends leftover upgrader budget on CARRY+MOVE pairs up to 4 CARRY", () => {
+    const at550 = buildUpgraderBody(550);
+    expect(calcBodyCost(at550)).toBe(550);
+    expect(at550.filter((p) => p === "work").length).toBe(2);
+    expect(at550.filter((p) => p === "carry").length).toBe(3);
+    expect(at550.filter((p) => p === "move").length).toBe(4);
+
+    const at800 = buildUpgraderBody(800);
+    expect(calcBodyCost(at800)).toBe(800);
+    expect(at800.filter((p) => p === "work").length).toBe(4);
+    expect(at800.filter((p) => p === "carry").length).toBe(3);
+    expect(at800.filter((p) => p === "move").length).toBe(5);
+
+    // Large budgets still keep the full 15 WORK cap (carry pairs only top up small ones).
+    expect(buildUpgraderBody(10_000).filter((p) => p === "work").length).toBe(15);
+  });
+
   it("uses 2:1 CARRY:MOVE for road haulers and 1:1 offroad", () => {
     const roadHauler = buildHaulerBody(600, true);
     const offroadHauler = buildHaulerBody(600, false);
@@ -141,12 +158,27 @@ describe("BodyBuilder", () => {
     expect(calcBodyCost(large)).toBeLessThanOrEqual(100_000);
   });
 
-  it("keeps the courier at a 1:1 CARRY:MOVE ratio for cross-room travel", () => {
+  it("keeps the courier at a 1:1 CARRY:MOVE ratio and scales up to 50 parts (1250 carry)", () => {
     const courier = buildCourierBody(600);
 
     expect(courier).toEqual(buildHaulerBody(600, false));
     expect(courier.filter((p) => p === "carry").length).toBe(6);
     expect(courier.filter((p) => p === "move").length).toBe(6);
+
+    const largeCourier = buildCourierBody(10_000);
+    expect(largeCourier.filter((p) => p === "carry").length).toBe(25);
+    expect(largeCourier.filter((p) => p === "move").length).toBe(25);
+    expect(calcBodyCost(largeCourier)).toBe(2500);
+  });
+
+  it("keeps small RCL 1-2 defenders at a 1:1 MOVE:ATTACK ratio below 670 energy", () => {
+    const small300 = buildDefenderBody(300);
+    const small550 = buildDefenderBody(550);
+
+    expect(small300.filter((p) => p === "move").length).toBe(2);
+    expect(small300.filter((p) => p === "attack").length).toBe(2);
+    expect(small550.filter((p) => p === "move").length).toBe(4);
+    expect(small550.filter((p) => p === "attack").length).toBe(4);
   });
 });
 

@@ -8,7 +8,8 @@ export type OperationType =
   | "fortify_target"
   | "manual_task"
   | "sell_energy"
-  | "expand_room";
+  | "expand_room"
+  | "supply_energy";
 
 export interface RoomSellProgress {
   /** Initial storage + terminal energy captured when room selling begins. */
@@ -55,6 +56,12 @@ export interface OperationParams {
   waypoints?: string[];
   /** Future target shard identifier for portal transfers (reserved). */
   targetShard?: string;
+  /** Target storage or cumulative energy goal for `supply_energy` (default 100_000). */
+  targetEnergy?: number;
+  /** Minimum donor storage energy preserved when supplying energy (default 100_000). */
+  minDonorStorage?: number;
+  /** Cumulative energy delivered by couriers/terminal bridge in `supply_energy`. */
+  deliveredEnergy?: number;
   /** Custom task payload for manual_task operation. */
   task?: {
     type: TaskType;

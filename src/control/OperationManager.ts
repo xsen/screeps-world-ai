@@ -25,7 +25,7 @@ export interface ColonyOperationDirectives {
     /** Energy to stage in the terminal, capped by `reserveEnergy`. */
     terminalTargetEnergy: number;
   };
-  /** Set while an `expand_room` operation targets this room, so terminal energy is drained into storage. */
+  /** Set while an `expand_room` or `supply_energy` operation targets this room, so terminal energy is drained into storage. */
   drainTerminal?: boolean;
 }
 
@@ -129,7 +129,7 @@ export function applyOperationsToColony(
           };
         }
       }
-    } else if (op.type === "expand_room") {
+    } else if (op.type === "expand_room" || op.type === "supply_energy") {
       directives.drainTerminal = true;
     }
   }
@@ -154,6 +154,10 @@ export function getOperationSummaries(
         const summary = `rooms=${done}/${entries.length} sold=${sold} spent=${spent}/${target} credits=${credits}`;
         note = note ? `${note} | ${summary}` : summary;
       }
+    }
+    if (op.type === "supply_energy") {
+      const summary = `delivered=${op.params.deliveredEnergy ?? 0}/${op.params.targetEnergy ?? 100_000}`;
+      note = note ? `${note} | ${summary}` : summary;
     }
     return {
       id: op.id,

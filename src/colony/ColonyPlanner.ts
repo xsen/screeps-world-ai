@@ -185,7 +185,7 @@ export function evaluateUpgradePlan(input: UpgradePlanInput): UpgradePlanResult 
 
   if (!input.hasStorage) {
     return {
-      desiredUpgraders: Math.min(2, Math.max(1, input.sourceCount)),
+      desiredUpgraders: Math.min(3, Math.max(2, input.sourceCount)),
       shouldQueueTask: true,
       maintainingRcl8: false,
       useRcl8MaintainerBody: false,
@@ -211,7 +211,15 @@ export function evaluateUpgradePlan(input: UpgradePlanInput): UpgradePlanResult 
   }
 
   const desiredUpgraders =
-    input.storageEnergy >= 150_000 ? 3 : input.storageEnergy >= 50_000 ? 2 : 1;
+    input.storageEnergy >= 400_000
+      ? 5
+      : input.storageEnergy >= 250_000
+        ? 4
+        : input.storageEnergy >= 150_000
+          ? 3
+          : input.storageEnergy >= 50_000
+            ? 2
+            : 1;
 
   return {
     desiredUpgraders,
@@ -284,6 +292,50 @@ function assignedSourceOfMiner(creep: Creep, queue: TaskQueue): string | undefin
   return undefined;
 }
 
+/** Total defender count requested for the room from hostiles, invaders, and ops. */
+function desiredDefenderCount(intel: TickRoomIntel, directives?: ColonyOperationDirectives): number {
+  const autoDefenders =
+    intel.playerHostiles.length > 0
+      ? Math.min(intel.playerHostiles.length, 3)
+      : needsTowerlessInvaderDefense(intel)
+        ? Math.min(intel.invaders.length, 2)
+        : 0;
+  return Math.max(autoDefenders, directives?.forceDefenderCount ?? 0);
+}
+
+/** Clamps explicit fort target caps to the RCL stage ceiling below RCL 7. */
+function resolveStageCap(explicit: number | undefined, stagedCap: number, level: number): number {
+  const target = explicit ?? stagedCap;
+  return level >= 7 ? target : Math.min(target, stagedCap);
+}
+
+/** Freshly built ramparts below this hit count are stabilized ahead of normal repair. */
+const CRITICAL_RAMPART_HITS = 5_000;
+
+/** Builds a fort repair descriptor, escalating fresh <5k ramparts so workers stabilize them at once. */
+function buildFortTask(
+  id: string,
+  roomName: string,
+  basePriority: number,
+  target: { id: string; hits: number },
+  targetHits: number,
+  tick: number,
+): TaskDescriptor {
+  const critical = target.hits < CRITICAL_RAMPART_HITS;
+  return {
+    id,
+    type: "repair_fort",
+    scope: "colony",
+    room: roomName,
+    priority: critical ? Priority.REPAIR + 5 : basePriority,
+    requiredCap: { work: 1, carry: 1 },
+    preferredRole: critical ? undefined : "wallbuilder",
+    targetId: target.id,
+    meta: { targetHits: critical ? Math.min(targetHits, CRITICAL_RAMPART_HITS) : targetHits },
+    createdAt: tick,
+  };
+}
+
 /** Keeps repairing the current fort until it hits `targetHits` (or `hitsMax`), preventing target ping-pong. */
 export function pickStableFortTarget<T extends { id: string; hits: number; hitsMax?: number }>(
   existingId: string | undefined,
@@ -307,6 +359,30 @@ export function pickStableFortTarget<T extends { id: string; hits: number; hitsM
   }
 
   return existing ?? weakest;
+}
+
+/**
+ * Staged fort hit caps by RCL: early colonies fortify cheaply instead of
+ * burning wallbuilder time on high-RCL targets, and outer walls only get a
+ * higher cap once storage can feed construction.
+ */
+export function stagedFortCaps(
+  level: number,
+  hasStorage: boolean,
+): { innerCap: number; outerTarget: number } {
+  if (level <= 1) return { innerCap: 0, outerTarget: 0 };
+  if (level === 2) return { innerCap: 30_000, outerTarget: 30_000 };
+  if (level === 3) return { innerCap: 100_000, outerTarget: 100_000 };
+  if (level === 4 || level === 5) {
+    return { innerCap: 250_000, outerTarget: hasStorage ? 500_000 : 250_000 };
+  }
+  if (level === 6) return { innerCap: 500_000, outerTarget: 1_000_000 };
+  return { innerCap: DEFAULT_INNER_CAP, outerTarget: DEFAULT_OUTER_TARGET_HITS };
+}
+
+/** True when NPC invaders are attacking a room that has no towers yet. */
+export function needsTowerlessInvaderDefense(intel: TickRoomIntel): boolean {
+  return intel.towers.length === 0 && intel.invaders.length > 0;
 }
 
 /**
@@ -626,91 +702,85 @@ function queueTasks(
   }
 
   const defense = intel.room.memory.defense;
-  const innerCap = directives?.overrideInnerCap ?? defense?.innerCap ?? DEFAULT_INNER_CAP;
+  const level = intel.room.controller?.level ?? 8;
+  const hasStorage = Boolean(intel.room.storage?.my);
+  const staged = stagedFortCaps(level, hasStorage);
+  const innerCap = directives?.overrideInnerCap ?? resolveStageCap(defense?.innerCap, staged.innerCap, level);
   const outerTarget =
-    directives?.overrideOuterTargetHits ?? defense?.outerTargetHits ?? DEFAULT_OUTER_TARGET_HITS;
+    directives?.overrideOuterTargetHits ?? resolveStageCap(defense?.outerTargetHits, staged.outerTarget, level);
   const existingOuterId = queue.get(`${roomName}:fort:outer`)?.targetId;
   const existingInnerId = queue.get(`${roomName}:fort:inner`)?.targetId;
   let needsFortRepair = false;
 
-  if (defense && defense.outerRampartIds.length > 0) {
-    const outerSet = new Set(defense.outerRampartIds);
-    const outerCandidates: StructureRampart[] = [];
-    const innerCandidates: Structure[] = [...intel.walls];
+  // RCL 1 rooms have zero fort caps: never queue fort repairs there.
+  if (innerCap > 0 || outerTarget > 0) {
+    if (defense && defense.outerRampartIds.length > 0) {
+      const outerSet = new Set(defense.outerRampartIds);
+      const outerCandidates: StructureRampart[] = [];
+      const innerCandidates: Structure[] = [...intel.walls];
 
-    for (const rampart of intel.ramparts) {
-      if (outerSet.has(rampart.id)) {
-        outerCandidates.push(rampart);
-      } else {
-        innerCandidates.push(rampart);
+      for (const rampart of intel.ramparts) {
+        if (outerSet.has(rampart.id)) {
+          outerCandidates.push(rampart);
+        } else {
+          innerCandidates.push(rampart);
+        }
       }
-    }
 
-    const chosenOuter = pickStableFortTarget(existingOuterId, outerCandidates, outerTarget);
-    const chosenInner = pickStableFortTarget(existingInnerId, innerCandidates, innerCap);
-    needsFortRepair = Boolean(chosenOuter || chosenInner);
+      const chosenOuter = pickStableFortTarget(existingOuterId, outerCandidates, outerTarget);
+      const chosenInner = pickStableFortTarget(existingInnerId, innerCandidates, innerCap);
+      needsFortRepair = Boolean(chosenOuter || chosenInner);
 
-    if (chosenOuter) {
-      upsertStable(
-        queue,
-        {
-          id: `${roomName}:fort:outer`,
-          type: "repair_fort",
-          scope: "colony",
-          room: roomName,
-          priority: Priority.FORTIFY_OUTER,
-          requiredCap: { work: 1, carry: 1 },
-          preferredRole: "wallbuilder",
-          targetId: chosenOuter.id,
-          meta: { targetHits: outerTarget },
-          createdAt: tick,
-        },
-        validColonyIds,
-      );
-    }
+      if (chosenOuter) {
+        upsertStable(
+          queue,
+          buildFortTask(
+            `${roomName}:fort:outer`,
+            roomName,
+            Priority.FORTIFY_OUTER,
+            chosenOuter,
+            outerTarget,
+            tick,
+          ),
+          validColonyIds,
+        );
+      }
 
-    if (chosenInner) {
-      upsertStable(
-        queue,
-        {
-          id: `${roomName}:fort:inner`,
-          type: "repair_fort",
-          scope: "colony",
-          room: roomName,
-          priority: Priority.FORTIFY_INNER,
-          requiredCap: { work: 1, carry: 1 },
-          preferredRole: "wallbuilder",
-          targetId: chosenInner.id,
-          meta: { targetHits: innerCap },
-          createdAt: tick,
-        },
-        validColonyIds,
+      if (chosenInner) {
+        upsertStable(
+          queue,
+          buildFortTask(
+            `${roomName}:fort:inner`,
+            roomName,
+            Priority.FORTIFY_INNER,
+            chosenInner,
+            innerCap,
+            tick,
+          ),
+          validColonyIds,
+        );
+      }
+    } else {
+      const chosen = pickStableFortTarget(
+        existingInnerId,
+        [...intel.walls, ...intel.ramparts],
+        innerCap,
       );
-    }
-  } else {
-    const chosen = pickStableFortTarget(
-      existingInnerId,
-      [...intel.walls, ...intel.ramparts],
-      innerCap,
-    );
-    needsFortRepair = Boolean(chosen);
-    if (chosen) {
-      upsertStable(
-        queue,
-        {
-          id: `${roomName}:fort:inner`,
-          type: "repair_fort",
-          scope: "colony",
-          room: roomName,
-          priority: Priority.FORTIFY_INNER,
-          requiredCap: { work: 1, carry: 1 },
-          preferredRole: "wallbuilder",
-          targetId: chosen.id,
-          meta: { targetHits: innerCap },
-          createdAt: tick,
-        },
-        validColonyIds,
-      );
+      needsFortRepair = Boolean(chosen);
+      if (chosen) {
+        upsertStable(
+          queue,
+          buildFortTask(
+            `${roomName}:fort:inner`,
+            roomName,
+            Priority.FORTIFY_INNER,
+            chosen,
+            innerCap,
+            tick,
+          ),
+          validColonyIds,
+        );
+      }
     }
   }
 
@@ -734,11 +804,12 @@ function queueTasks(
     }
   }
 
-  if (intel.playerHostiles.length > 0 || (directives?.forceDefenderCount ?? 0) > 0) {
+  const defenderSlots = desiredDefenderCount(intel, directives);
+  for (let slot = 0; slot < defenderSlots; slot += 1) {
     upsertStable(
       queue,
       {
-        id: `${roomName}:defend`,
+        id: `${roomName}:defend:${slot}`,
         type: "defend_room",
         scope: "colony",
         room: roomName,
@@ -873,6 +944,17 @@ function initialTaskFor(
     return queue.get(fallbackId) ? fallbackId : undefined;
   }
 
+  if (role === "defender") {
+    for (let slot = 0; slot < 3; slot += 1) {
+      const candidateId = `${roomName}:defend:${slot}`;
+      if (queue.get(candidateId) && !queue.getAssignedCreep(candidateId)) {
+        return candidateId;
+      }
+    }
+    const fallbackId = `${roomName}:defend:0`;
+    return queue.get(fallbackId) ? fallbackId : undefined;
+  }
+
   const id =
     role === "upgrader"
       ? `${roomName}:upgrade:0`
@@ -880,9 +962,7 @@ function initialTaskFor(
         ? queue.get(`${roomName}:fort:outer`)
           ? `${roomName}:fort:outer`
           : `${roomName}:fort:inner`
-        : role === "defender"
-          ? `${roomName}:defend`
-          : `${roomName}:fill_spawn`;
+        : `${roomName}:fill_spawn`;
 
   return queue.get(id) ? id : undefined;
 }
@@ -984,8 +1064,6 @@ function queueSpawns(
         ? repairWorkers
         : 0;
 
-  const autoDefenders =
-    intel.playerHostiles.length > 0 ? Math.min(intel.playerHostiles.length, 3) : 0;
   const desiredWallBuilders =
     needsFortRepair && (!hasStorage || storageEnergy >= STORAGE_UPGRADE_RESERVE) ? 1 : 0;
 
@@ -1017,7 +1095,7 @@ function queueSpawns(
     },
     {
       role: "defender",
-      desired: Math.max(autoDefenders, directives?.forceDefenderCount ?? 0),
+      desired: desiredDefenderCount(intel, directives),
       body: buildDefenderBody(capacity),
     },
   ];

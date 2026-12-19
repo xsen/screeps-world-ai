@@ -186,9 +186,15 @@ export function buildPioneerBody(budget: number): BodyPartConstant[] {
   return body;
 }
 
-/** Expedition courier: 1:1 CARRY:MOVE, the ratio that walks offroad between rooms. */
+/** Expedition courier: 1:1 CARRY:MOVE up to the 50-part cap (25 CARRY = 1250 capacity). */
 export function buildCourierBody(budget: number): BodyPartConstant[] {
-  return buildHaulerBody(budget, false);
+  return allocate(
+    [
+      { part: "carry", weight: 1 },
+      { part: "move", weight: 1 },
+    ],
+    budget,
+  );
 }
 
 /** Generalist used to build and repair anything in the colony. */
@@ -245,6 +251,19 @@ export function buildUpgraderBody(budget: number): BodyPartConstant[] {
     return ["work", "carry", "move"];
   }
 
+  // Spend leftover budget on cheap CARRY+MOVE pairs: keeps early upgraders
+  // agile (max 4 CARRY) while tripling carry capacity on small budgets.
+  let carryCount = body.filter((p) => p === "carry").length;
+  while (
+    cost + 100 <= budget &&
+    body.length + 2 <= MAX_BODY_PARTS &&
+    carryCount < 4
+  ) {
+    body.push("carry", "move");
+    cost += 100;
+    carryCount += 1;
+  }
+
   return body;
 }
 
@@ -275,8 +294,20 @@ export function buildWallBuilderBody(budget: number): BodyPartConstant[] {
   );
 }
 
-/** Attacks hostiles; tough so it survives the exchange, heal to recover allies. */
+/** Minimum budget for the full tough+move+attack+ranged+heal defender unit. */
+const FULL_DEFENDER_UNIT_COST = 670;
+
+/** Attacks hostiles; uses agile 1:1 MOVE:ATTACK below 670 energy, full skirmisher above. */
 export function buildDefenderBody(budget: number): BodyPartConstant[] {
+  if (budget < FULL_DEFENDER_UNIT_COST) {
+    return allocate(
+      [
+        { part: "move", weight: 1 },
+        { part: "attack", weight: 1 },
+      ],
+      budget,
+    );
+  }
   return allocate(
     [
       { part: "tough", weight: 1 },

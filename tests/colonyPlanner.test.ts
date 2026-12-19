@@ -3,6 +3,11 @@ globalScope["STRUCTURE_WALL"] = "wall";
 globalScope["STRUCTURE_RAMPART"] = "rampart";
 globalScope["STRUCTURE_ROAD"] = "road";
 globalScope["STRUCTURE_CONTAINER"] = "container";
+globalScope["RESOURCE_ENERGY"] = "energy";
+globalScope["CONTROLLER_DOWNGRADE"] = [
+  0, 10_000, 20_000, 50_000, 120_000, 350_000, 750_000, 1_200_000, 2_000_000,
+];
+globalScope["Memory"] = {};
 
 import { describe, expect, it } from "vitest";
 import { buildMinerBody } from "../src/colony/BodyBuilder.ts";
@@ -12,9 +17,14 @@ import {
   evaluateUpgradePlan,
   pickIdleParkStep,
   pickStableFortTarget,
+  planColony,
   selectDamagedStructures,
+  stagedFortCaps,
 } from "../src/colony/ColonyPlanner.ts";
+import { SpawnQueue } from "../src/colony/SpawnManager.ts";
 import { Priority } from "../src/constants/priorities.ts";
+import { DEFAULT_INNER_CAP, DEFAULT_OUTER_TARGET_HITS } from "../src/constants/economy.ts";
+import type { TickRoomIntel } from "../src/core/RoomIntel.ts";
 import { updateMoveProgress } from "../src/movement/MoveHelper.ts";
 import { TaskQueue } from "../src/tasks/TaskQueue.ts";
 
@@ -211,6 +221,56 @@ describe("evaluateUpgradePlan", () => {
     });
     expect(richStorage.desiredUpgraders).toBe(3);
     expect(richStorage.shouldQueueTask).toBe(true);
+
+    const boosted250 = evaluateUpgradePlan({
+      level: 4,
+      ticksToDowngrade: 30_000,
+      maxTimer: 40_000,
+      hasStorage: true,
+      storageEnergy: 260_000,
+      wasMaintainingRcl8: false,
+      sourceCount: 1,
+    });
+    expect(boosted250.desiredUpgraders).toBe(4);
+
+    const boosted400 = evaluateUpgradePlan({
+      level: 5,
+      ticksToDowngrade: 60_000,
+      maxTimer: 80_000,
+      hasStorage: true,
+      storageEnergy: 420_000,
+      wasMaintainingRcl8: false,
+      sourceCount: 1,
+    });
+    expect(boosted400.desiredUpgraders).toBe(5);
+  });
+
+  it("keeps at least 2 early upgraders even in a 1-source storage-less room", () => {
+    const early = evaluateUpgradePlan({
+      level: 2,
+      ticksToDowngrade: 5_000,
+      maxTimer: 10_000,
+      hasStorage: false,
+      storageEnergy: 0,
+      wasMaintainingRcl8: false,
+      sourceCount: 1,
+    });
+    expect(early.desiredUpgraders).toBe(2);
+    expect(early.shouldQueueTask).toBe(true);
+  });
+});
+
+describe("stagedFortCaps", () => {
+  it("scales fort hit caps by RCL", () => {
+    expect(stagedFortCaps(1, false)).toEqual({ innerCap: 0, outerTarget: 0 });
+    expect(stagedFortCaps(2, false)).toEqual({ innerCap: 30_000, outerTarget: 30_000 });
+    expect(stagedFortCaps(3, false)).toEqual({ innerCap: 100_000, outerTarget: 100_000 });
+    expect(stagedFortCaps(4, false)).toEqual({ innerCap: 250_000, outerTarget: 250_000 });
+    expect(stagedFortCaps(6, true)).toEqual({ innerCap: 500_000, outerTarget: 1_000_000 });
+    expect(stagedFortCaps(8, true)).toEqual({
+      innerCap: DEFAULT_INNER_CAP,
+      outerTarget: DEFAULT_OUTER_TARGET_HITS,
+    });
   });
 });
 
@@ -387,5 +447,87 @@ describe("selectDamagedStructures", () => {
     expect(ids(selectDamagedStructures([healthyRoad], new Set(["road"])))).toEqual(["road"]);
     // Once the repair lands the last hit, the target is dropped again.
     expect(selectDamagedStructures([structure("road", STRUCTURE_ROAD, 1_000, 1_000)], new Set(["road"]))).toEqual([]);
+  });
+});
+
+describe("towerless invader defense", () => {
+  function fakeStore(): Resource<RESOURCE_ENERGY> {
+    return {
+      getUsedCapacity: () => 0,
+      getFreeCapacity: () => 0,
+      [RESOURCE_ENERGY]: 0,
+    } as unknown as Resource<RESOURCE_ENERGY>;
+  }
+
+  function fakeIntel(towers: StructureTower[], invaders: Creep[]): TickRoomIntel {
+    return {
+      room: {
+        name: "W1N1",
+        memory: {},
+        energyCapacityAvailable: 550,
+        controller: { level: 4, pos: { x: 25, y: 25 }, ticksToDowngrade: 50_000 },
+        storage: undefined,
+        terminal: undefined,
+      } as unknown as Room,
+      myCreeps: [],
+      creepsByRole: {},
+      hostiles: [...invaders],
+      playerHostiles: [],
+      invaders,
+      injuredAllies: [],
+      structures: [],
+      spawns: [],
+      extensions: [],
+      towers,
+      containers: [],
+      links: [],
+      ramparts: [],
+      walls: [],
+      constructionSites: [],
+      droppedEnergy: [],
+      tombstonesWithEnergy: [],
+      structureCount: 0,
+    };
+  }
+
+  function plan(intel: TickRoomIntel): { queue: TaskQueue; spawnQueue: SpawnQueue } {
+    const queue = new TaskQueue();
+    const spawnQueue = new SpawnQueue();
+    planColony(intel, queue, spawnQueue, 100);
+    return { queue, spawnQueue };
+  }
+
+  it("queues a defend slot per defender and spawns defenders when invaders attack a towerless room", () => {
+    const invaders = [{ name: "Invader1" }, { name: "Invader2" }] as unknown as Creep[];
+    const { queue, spawnQueue } = plan(fakeIntel([], invaders));
+
+    expect(queue.get("W1N1:defend:0")?.type).toBe("defend_room");
+    expect(queue.get("W1N1:defend:1")?.type).toBe("defend_room");
+    const defender = spawnQueue
+      .getForColony("W1N1")
+      .find((req) => req.role === "defender");
+    expect(defender).toBeDefined();
+    expect(defender?.body.some((part) => part === "attack" || part === "ranged_attack")).toBe(true);
+    expect(defender?.initialTaskId).toBe("W1N1:defend:0");
+  });
+
+  it("does not spawn defenders for NPC invaders when a tower is present", () => {
+    const invaders = [{ name: "Invader" }] as unknown as Creep[];
+    const fakeTower = { store: fakeStore() } as unknown as StructureTower;
+    const { queue, spawnQueue } = plan(fakeIntel([fakeTower], invaders));
+
+    expect(queue.get("W1N1:defend:0")).toBeUndefined();
+    expect(spawnQueue.getForColony("W1N1").some((req) => req.role === "defender")).toBe(false);
+  });
+
+  it("escalates fresh <5k-hit ramparts above road repair so workers stabilize them immediately", () => {
+    const intel = fakeIntel([], []);
+    intel.ramparts = [{ id: "r-fresh", hits: 1, hitsMax: 300_000 } as unknown as StructureRampart];
+    const { queue } = plan(intel);
+
+    const task = queue.get("W1N1:fort:inner");
+    expect(task?.priority).toBe(45);
+    expect(task?.preferredRole).toBeUndefined();
+    expect(task?.meta?.targetHits).toBe(5_000);
   });
 });

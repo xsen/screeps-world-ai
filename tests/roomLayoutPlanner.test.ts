@@ -224,7 +224,8 @@ describe("computePlannedPlacements", () => {
       road: [pt(25, 29), pt(25, 30), pt(25, 31)],
     });
 
-    const placements = computePlannedPlacements({
+    // Storage not built yet -> roads stay deferred while storage is queued.
+    const beforeStorage = computePlannedPlacements({
       plan,
       rcl: 6,
       existingStructures: [],
@@ -233,8 +234,7 @@ describe("computePlannedPlacements", () => {
       maxActiveSites: 10,
       maxNewPlacements: 10,
     });
-
-    expect(typeList(placements)).toEqual([
+    expect(typeList(beforeStorage)).toEqual([
       "spawn",
       "container",
       "container",
@@ -242,56 +242,75 @@ describe("computePlannedPlacements", () => {
       "extension",
       "tower",
       "storage",
+    ]);
+
+    // Once storage exists, roads queue cleanly.
+    const afterStorage = computePlannedPlacements({
+      plan,
+      rcl: 6,
+      existingStructures: [{ x: 25, y: 28, structureType: "storage" }],
+      existingSites: [],
+      sources: [pt(4, 5), pt(46, 45)],
+      maxActiveSites: 10,
+      maxNewPlacements: 10,
+    });
+    expect(typeList(afterStorage)).toEqual([
+      "spawn",
+      "container",
+      "container",
+      "extension",
+      "extension",
+      "tower",
       "road",
       "road",
       "road",
     ]);
-    expect(coordList(placements)).toEqual([
+    expect(coordList(afterStorage)).toEqual([
       "25,25",
       "5,5",
       "45,45",
       "25,24",
       "25,26",
       "27,25",
-      "25,28",
       "25,29",
       "25,30",
       "25,31",
     ]);
   });
 
-  it("holds roads back at RCL 1-2 while core spawn/extension work is pending", () => {
-    const plan = planOf({
+  it("defers roads until storage at RCL 4 (or RCL 3 without storage) and unlocks perimeter ramparts at RCL 2", () => {
+    const noStoragePlan = planOf({
       spawn: [pt(25, 25)],
       extension: [pt(25, 26)],
       road: [pt(25, 27)],
     });
 
-    // Nothing built yet: the pioneer spawn comes first, no road site.
+    // RCL 1-2 never places roads, even after core spawn + extension exist.
     expect(
       typeList(
-        computePlannedPlacements({ plan, rcl: 1, existingStructures: [], existingSites: [] }),
+        computePlannedPlacements({ plan: noStoragePlan, rcl: 1, existingStructures: [], existingSites: [] }),
       ),
     ).toEqual(["spawn"]);
-
-    // Spawn built, but the planned extension is still pending at RCL 2 -> still no road.
     expect(
       typeList(
         computePlannedPlacements({
-          plan,
+          plan: noStoragePlan,
           rcl: 2,
-          existingStructures: [{ x: 25, y: 25, structureType: "spawn" }],
+          existingStructures: [
+            { x: 25, y: 25, structureType: "spawn" },
+            { x: 25, y: 26, structureType: "extension" },
+          ],
           existingSites: [],
         }),
       ),
-    ).toEqual(["extension"]);
+    ).toEqual([]);
 
-    // Core economy complete -> the road finally queues.
+    // Without storage in the plan, RCL 3 queues road once core is built.
     expect(
       coordList(
         computePlannedPlacements({
-          plan,
-          rcl: 2,
+          plan: noStoragePlan,
+          rcl: 3,
           existingStructures: [
             { x: 25, y: 25, structureType: "spawn" },
             { x: 25, y: 26, structureType: "extension" },
@@ -301,10 +320,106 @@ describe("computePlannedPlacements", () => {
       ),
     ).toEqual(["25,27"]);
 
-    // RCL 3 ignores the fast-start guard even with the spawn unbuilt.
+    // With storage in the plan, roads wait until RCL 4 AND built storage.
+    const withStoragePlan = planOf({
+      spawn: [pt(25, 25)],
+      extension: [pt(25, 26)],
+      storage: [pt(25, 28)],
+      road: [pt(25, 27)],
+    });
     expect(
-      typeList(computePlannedPlacements({ plan, rcl: 3, existingStructures: [], existingSites: [] })),
-    ).toEqual(["spawn", "extension", "road"]);
+      typeList(
+        computePlannedPlacements({
+          plan: withStoragePlan,
+          rcl: 3,
+          existingStructures: [
+            { x: 25, y: 25, structureType: "spawn" },
+            { x: 25, y: 26, structureType: "extension" },
+          ],
+          existingSites: [],
+        }),
+      ),
+    ).toEqual([]);
+    expect(
+      typeList(
+        computePlannedPlacements({
+          plan: withStoragePlan,
+          rcl: 4,
+          existingStructures: [
+            { x: 25, y: 25, structureType: "spawn" },
+            { x: 25, y: 26, structureType: "extension" },
+          ],
+          existingSites: [],
+        }),
+      ),
+    ).toEqual(["storage"]);
+    expect(
+      typeList(
+        computePlannedPlacements({
+          plan: withStoragePlan,
+          rcl: 4,
+          existingStructures: [
+            { x: 25, y: 25, structureType: "spawn" },
+            { x: 25, y: 26, structureType: "extension" },
+            { x: 25, y: 28, structureType: "storage" },
+          ],
+          existingSites: [],
+        }),
+      ),
+    ).toEqual(["road"]);
+
+    // Perimeter ramparts (wall-adjacent or pure-rampart standalone) unlock at RCL 2 after core.
+    const perimeterPlan = planOf({
+      spawn: [pt(25, 25)],
+      constructedWall: [pt(10, 11)],
+      rampart: [pt(10, 10), pt(25, 25)], // 10,10 is wall-ring gap; 25,25 covers spawn (inner)
+    });
+    expect(
+      coordList(
+        computePlannedPlacements({
+          plan: perimeterPlan,
+          rcl: 2,
+          existingStructures: [{ x: 25, y: 25, structureType: "spawn" }],
+          existingSites: [],
+        }),
+      ),
+    ).toEqual(["10,10"]);
+
+    // Multi-tile W-R-R-R-W gate propagates perimeter membership across adjacent standalone ramparts.
+    const wideGatePlan = planOf({
+      spawn: [pt(25, 25)],
+      constructedWall: [pt(10, 10), pt(14, 10)],
+      rampart: [pt(11, 10), pt(12, 10), pt(13, 10), pt(25, 25)],
+    });
+    expect(
+      coordList(
+        computePlannedPlacements({
+          plan: wideGatePlan,
+          rcl: 2,
+          existingStructures: [{ x: 25, y: 25, structureType: "spawn" }],
+          existingSites: [],
+        }),
+      ),
+    ).toEqual(["11,10", "12,10", "13,10"]);
+
+    // Pure-rampart room (zero constructedWall in plan) places standalone ramparts at RCL 2 even if a stray neutral wall exists.
+    const pureRampartPlan = planOf({
+      spawn: [pt(25, 25)],
+      rampart: [pt(10, 10), pt(25, 25)],
+    });
+    expect(
+      coordList(
+        computePlannedPlacements({
+          plan: pureRampartPlan,
+          rcl: 2,
+          existingStructures: [
+            { x: 25, y: 25, structureType: "spawn" },
+            { x: 40, y: 40, structureType: "constructedWall" },
+          ],
+          existingSites: [],
+        }),
+      ),
+    ).toEqual(["10,10"]);
   });
 
   it("respects CONTROLLER_STRUCTURES caps per RCL", () => {
@@ -360,7 +475,7 @@ describe("computePlannedPlacements", () => {
   });
 
   it("caps new sites by the room's active site budget", () => {
-    const plan = planOf({ spawn: [pt(25, 25)], road: [pt(25, 27), pt(25, 28)] });
+    const plan = planOf({ spawn: [pt(25, 25)], extension: [pt(25, 26), pt(25, 27)] });
     const threeSites = [
       { x: 10, y: 10, structureType: "extension" },
       { x: 11, y: 10, structureType: "extension" },
@@ -369,8 +484,15 @@ describe("computePlannedPlacements", () => {
 
     // 3 of the default 5 slots are live, so only 2 new sites are queued.
     expect(
-      coordList(computePlannedPlacements({ plan, rcl: 3, existingStructures: [], existingSites: threeSites })),
-    ).toEqual(["25,25", "25,27"]);
+      coordList(
+        computePlannedPlacements({
+          plan,
+          rcl: 3,
+          existingStructures: [],
+          existingSites: threeSites,
+        }),
+      ),
+    ).toEqual(["25,25", "25,26"]);
 
     const fiveSites = [...threeSites, { x: 13, y: 10, structureType: "extension" }, { x: 14, y: 10, structureType: "extension" }];
     expect(computePlannedPlacements({ plan, rcl: 3, existingStructures: [], existingSites: fiveSites })).toEqual([]);
@@ -425,14 +547,14 @@ describe("computePlannedPlacements", () => {
     ).toEqual(["45,43", "25,25", "5,7"]);
   });
 
-  it("gates ramparts and walls behind buildDefense and minDefenseRcl", () => {
+  it("gates inner ramparts and walls behind buildDefense and minDefenseRcl", () => {
     const defense = planOf({
       spawn: [pt(25, 25)],
-      rampart: [pt(10, 10)],
+      rampart: [pt(25, 25)], // inner building-cover rampart (not standalone/wall-adjacent)
       constructedWall: [pt(10, 11)],
     });
 
-    // Default minDefenseRcl is 4, so RCL 3 queues no defense at all.
+    // Default minDefenseRcl is 4, so RCL 3 queues no inner defense at all.
     expect(
       typeList(computePlannedPlacements({ plan: defense, rcl: 3, existingStructures: [], existingSites: [] })),
     ).toEqual(["spawn"]);
@@ -442,7 +564,7 @@ describe("computePlannedPlacements", () => {
 
     // An explicit plan threshold wins over the default.
     const lateDefense = planOf(
-      { spawn: [pt(25, 25)], rampart: [pt(10, 10)], constructedWall: [pt(10, 11)] },
+      { spawn: [pt(25, 25)], rampart: [pt(25, 25)], constructedWall: [pt(10, 11)] },
       { minDefenseRcl: 6 },
     );
     expect(
@@ -452,9 +574,9 @@ describe("computePlannedPlacements", () => {
       typeList(computePlannedPlacements({ plan: lateDefense, rcl: 6, existingStructures: [], existingSites: [] })),
     ).toEqual(["spawn", "rampart", "constructedWall"]);
 
-    // buildDefense: false keeps walls and ramparts out even at RCL 8.
+    // buildDefense: false keeps walls and both perimeter and inner ramparts out even at RCL 8.
     const noDefense = planOf(
-      { spawn: [pt(25, 25)], rampart: [pt(10, 10)], constructedWall: [pt(10, 11)] },
+      { spawn: [pt(25, 25)], rampart: [pt(10, 10), pt(25, 25)], constructedWall: [pt(10, 11)] },
       { buildDefense: false },
     );
     expect(
@@ -477,12 +599,13 @@ describe("computePlannedPlacements", () => {
           rcl: 4,
           existingStructures: [
             { x: 25, y: 25, structureType: "spawn" }, // planned spawn already built
+            { x: 25, y: 26, structureType: "extension" }, // core extension built so roads unlock
             { x: 10, y: 10, structureType: "constructedWall" }, // neutral wall owns its tile
           ],
-          existingSites: [{ x: 25, y: 26, structureType: "extension" }], // site already covers this tile
+          existingSites: [],
         }),
       ),
-    ).toEqual(["11,10", "12,10"]);
+    ).toEqual(["12,10", "11,10"]);
 
     // A non-plan structure (portal) still blocks its tile.
     expect(
@@ -865,7 +988,7 @@ describe("syncRoomLayout", () => {
     ]);
   });
 
-  it("unblocks RCL 1-2 roads when existing off-plan structures already hit the core cap", () => {
+  it("unblocks RCL 3 roads when existing off-plan structures already hit the core cap", () => {
     const plan = parseRoomPlannerJson({
       buildings: {
         spawn: [pt(20, 20)],
@@ -874,7 +997,7 @@ describe("syncRoomLayout", () => {
     });
     const placements = computePlannedPlacements({
       plan,
-      rcl: 2,
+      rcl: 3,
       existingStructures: [{ x: 10, y: 10, structureType: "spawn" }],
       existingSites: [],
     });

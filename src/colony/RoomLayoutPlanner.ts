@@ -35,13 +35,21 @@ const STORE_GATED = new Set<PlanStructureType>(["storage", "terminal", "factory"
 
 const PLAN_TYPE_LOOKUP: ReadonlySet<string> = new Set<string>(PLAN_STRUCTURE_TYPES);
 
-/** Fast-bootstrap build order: core economy first, defense last. */
-const BUILD_ORDER: PlanStructureType[] = [
+/**
+ * Fast-bootstrap build order: core economy first, defense last.
+ *
+ * `PERIMETER_RAMPART_STEP` is a synthetic step (not a structure type): it queues
+ * the ramparts that hug the wall ring right after `storage`, so a young room gets
+ * its perimeter sealed long before `minDefenseRcl` would allow any defense.
+ */
+const PERIMETER_RAMPART_STEP = "perimeterRampart" as const;
+const BUILD_SEQUENCE: readonly (PlanStructureType | typeof PERIMETER_RAMPART_STEP)[] = [
   "spawn",
   "container",
   "extension",
   "tower",
   "storage",
+  PERIMETER_RAMPART_STEP,
   "link",
   "terminal",
   "road",
@@ -56,6 +64,12 @@ const BUILD_ORDER: PlanStructureType[] = [
 ];
 /** Types that must be finished before `road` is worth spending energy on. */
 const CORE_BUILD_TYPES: PlanStructureType[] = ["spawn", "container", "extension"];
+/** RCL at which roads queue when the plan has no storage to feed. */
+const MIN_ROAD_RCL_WITHOUT_STORAGE = 3;
+/** RCL at which planned roads queue, and only once that storage really exists. */
+const MIN_ROAD_RCL_WITH_STORAGE = 4;
+/** RCL at which ramparts adjacent to the wall ring start queueing. */
+const MIN_PERIMETER_DEFENSE_RCL = 2;
 
 function isPlanStructureType(value: string): value is PlanStructureType {
   return PLAN_TYPE_LOOKUP.has(value);
@@ -335,7 +349,7 @@ export function computePlannedPlacements(input: LayoutPlacementInput): PlannedPl
     return false;
   };
 
-  // Roads are pointless while pioneers still need reachable core economy work.
+  // Core economy still unfinished decides whether roads are worth paving at all.
   const corePending = CORE_BUILD_TYPES.some((type) => {
     const coords = plan.buildings[type];
     if (!coords || coords.length === 0) return false;
@@ -349,6 +363,49 @@ export function computePlannedPlacements(input: LayoutPlacementInput): PlannedPl
     }
     return built < Math.min(buildableTarget, cap);
   });
+
+  // A planned storage changes the calculus: roads behind it only pay off once
+  // that storage actually exists, at RCL 4 or later.
+  const hasStoragePlan = Boolean(plan.buildings.storage && plan.buildings.storage.length > 0);
+  const hasBuiltStorage = input.existingStructures.some(
+    (structure) => structure.structureType === "storage",
+  );
+
+  // Tiles that make a rampart part of the defensive perimeter rather than an
+  // inner building cover: connected to the plan's wall ring (handles multi-tile
+  // W-R-R-R-W gates), or standalone non-building ramparts in pure-rampart plans.
+  const planWalls = plan.buildings.constructedWall ?? [];
+  const hasWallRing = planWalls.length > 0;
+
+  const nonDefenseBuildingCoords = new Set<number>();
+  for (const type of PLAN_STRUCTURE_TYPES) {
+    if (type === "rampart" || type === "constructedWall" || type === "road") continue;
+    for (const coord of plan.buildings[type] ?? []) nonDefenseBuildingCoords.add(coord);
+  }
+
+  const perimeterRampartSet = new Set<number>();
+  const rampartCoords = plan.buildings.rampart ?? [];
+  if (!hasWallRing) {
+    for (const coord of rampartCoords) {
+      if (!nonDefenseBuildingCoords.has(coord)) perimeterRampartSet.add(coord);
+    }
+  } else {
+    const standaloneRamparts = rampartCoords.filter((coord) => !nonDefenseBuildingCoords.has(coord));
+    const frontier: RawPlannerPoint[] = planWalls.map(unpackPlanCoord);
+    for (let head = 0; head < frontier.length; head += 1) {
+      const origin = frontier[head];
+      for (const candidate of standaloneRamparts) {
+        if (perimeterRampartSet.has(candidate)) continue;
+        const point = unpackPlanCoord(candidate);
+        if (chebyshev(origin, point) <= 1) {
+          perimeterRampartSet.add(candidate);
+          frontier.push(point);
+        }
+      }
+    }
+  }
+
+  const isPerimeterRampartCoord = (coord: number): boolean => perimeterRampartSet.has(coord);
 
   const spawnAnchor: RawPlannerPoint =
     input.existingStructures.find((structure) => structure.structureType === "spawn") ??
@@ -376,18 +433,10 @@ export function computePlannedPlacements(input: LayoutPlacementInput): PlannedPl
   const minDefenseRcl = plan.minDefenseRcl ?? DEFAULT_MIN_DEFENSE_RCL;
   const placements: PlannedPlacement[] = [];
 
-  for (const type of BUILD_ORDER) {
-    const coords = plan.buildings[type];
-    if (!coords || coords.length === 0) continue;
-    if (placements.length >= limit) break;
-
-    if (type === "road" && rcl <= 2 && corePending) continue;
-    if ((type === "rampart" || type === "constructedWall") && (plan.buildDefense === false || rcl < minDefenseRcl)) {
-      continue;
-    }
-
+  /** Queues up to `cap` sites of one type, nearest the anchor first. */
+  const placeType = (type: PlanStructureType, coords: readonly number[]): void => {
     const cap = capOf(type, rcl);
-    if (cap <= 0) continue;
+    if (cap <= 0) return;
 
     for (const coord of orderCoords(type, coords)) {
       if (placements.length >= limit) break;
@@ -399,6 +448,37 @@ export function computePlannedPlacements(input: LayoutPlacementInput): PlannedPl
       counts.set(type, (counts.get(type) ?? 0) + 1);
       occupy(x, y, type);
     }
+  };
+
+  const perimeterRampartCoords = rampartCoords.filter(isPerimeterRampartCoord);
+  const innerRampartCoords = rampartCoords.filter((coord) => !isPerimeterRampartCoord(coord));
+
+  for (const step of BUILD_SEQUENCE) {
+    if (placements.length >= limit) break;
+
+    if (step === PERIMETER_RAMPART_STEP) {
+      // The wall ring is sealed from RCL 2, well before inner defense is worth it.
+      if (plan.buildDefense !== false && rcl >= MIN_PERIMETER_DEFENSE_RCL) {
+        placeType("rampart", perimeterRampartCoords);
+      }
+      continue;
+    }
+
+    const type = step;
+    const coords = type === "rampart" ? innerRampartCoords : plan.buildings[type];
+    if (!coords || coords.length === 0) continue;
+
+    if (type === "road") {
+      const roadsAllowed = hasStoragePlan
+        ? rcl >= MIN_ROAD_RCL_WITH_STORAGE && hasBuiltStorage
+        : rcl >= MIN_ROAD_RCL_WITHOUT_STORAGE && !corePending;
+      if (!roadsAllowed) continue;
+    }
+    if ((type === "rampart" || type === "constructedWall") && (plan.buildDefense === false || rcl < minDefenseRcl)) {
+      continue;
+    }
+
+    placeType(type, coords);
   }
 
   return placements;

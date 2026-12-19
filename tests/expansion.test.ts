@@ -2,16 +2,34 @@ const globalScope = globalThis as Record<string, unknown>;
 globalScope["RESOURCE_ENERGY"] = "energy";
 globalScope["OK"] = 0;
 globalScope["STRUCTURE_SPAWN"] = "spawn";
+globalScope["STRUCTURE_CONTAINER"] = "container";
+globalScope["STRUCTURE_EXTENSION"] = "extension";
+globalScope["STRUCTURE_TOWER"] = "tower";
+globalScope["STRUCTURE_STORAGE"] = "storage";
+globalScope["STRUCTURE_ROAD"] = "road";
+globalScope["STRUCTURE_RAMPART"] = "rampart";
+globalScope["STRUCTURE_WALL"] = "wall";
 globalScope["FIND_STRUCTURES"] = 107;
+globalScope["FIND_MY_CREEPS"] = 103;
+globalScope["FIND_HOSTILE_CREEPS"] = 104;
+globalScope["FIND_CONSTRUCTION_SITES"] = 108;
+globalScope["FIND_DROPPED_RESOURCES"] = 109;
+globalScope["FIND_TOMBSTONES"] = 110;
+globalScope["FIND_MINERALS"] = 111;
+globalScope["FIND_SOURCES"] = 106;
+globalScope["FIND_EXIT"] = 102;
+globalScope["TERRAIN_MASK_WALL"] = 1;
 
 import { describe, expect, it, vi } from "vitest";
 import {
   computeExpansionNeeds,
+  computeSupplyNeeds,
   inferRoleFromName,
   pickDonorRoom,
   planExpansionOperations,
   resolveNextHopRoom,
   runExpansionCreeps,
+  selectPioneerConstructionSite,
   type DonorRoomCandidate,
 } from "../src/colony/ExpansionManager.ts";
 import { SpawnQueue } from "../src/colony/SpawnManager.ts";
@@ -21,6 +39,19 @@ function makeExpandOp(room: string, params: OperationRecord["params"] = {}): Ope
   return {
     id: `op-expand-${room}`,
     type: "expand_room",
+    room,
+    status: "active",
+    createdAt: 100,
+    updatedAt: 100,
+    createdBy: "player",
+    params,
+  };
+}
+
+function makeSupplyOp(room: string, params: OperationRecord["params"] = {}): OperationRecord {
+  return {
+    id: `op-supply-${room}`,
+    type: "supply_energy",
     room,
     status: "active",
     createdAt: 100,
@@ -121,13 +152,32 @@ describe("computeExpansionNeeds", () => {
         targetEnergyCapacity: 1300,
         targetHasStorage: true,
         targetStorageEnergy: 20_000,
-        donorStorageEnergy: 500_000,
+        donorStorageEnergy: 200_000,
       }),
     ).toEqual({
       completed: false,
       desiredClaimers: 0,
       desiredPioneers: 0,
       desiredCouriers: 1,
+    });
+
+    expect(
+      computeExpansionNeeds({
+        op,
+        targetVisible: true,
+        targetOwned: true,
+        targetRcl: 4,
+        targetSpawnsCount: 1,
+        targetEnergyCapacity: 1300,
+        targetHasStorage: true,
+        targetStorageEnergy: 20_000,
+        donorStorageEnergy: 500_000,
+      }),
+    ).toEqual({
+      completed: false,
+      desiredClaimers: 0,
+      desiredPioneers: 0,
+      desiredCouriers: 2,
     });
   });
 
@@ -145,6 +195,104 @@ describe("computeExpansionNeeds", () => {
         donorStorageEnergy: 500_000,
       }).completed,
     ).toBe(true);
+  });
+
+  it("sends couriers to container-only rooms before RCL 4 storage when targetHasContainerSpace is true", () => {
+    const base = {
+      op,
+      targetVisible: true,
+      targetOwned: true,
+      targetRcl: 3,
+      targetSpawnsCount: 1,
+      targetEnergyCapacity: 550,
+      targetHasStorage: false,
+      targetStorageEnergy: 0,
+      donorStorageEnergy: 500_000,
+    };
+
+    expect(computeExpansionNeeds(base).desiredCouriers).toBe(0);
+    expect(
+      computeExpansionNeeds({ ...base, targetHasContainerSpace: false }).desiredCouriers,
+    ).toBe(0);
+    expect(
+      computeExpansionNeeds({ ...base, targetHasContainerSpace: true }).desiredCouriers,
+    ).toBe(1);
+  });
+});
+
+describe("computeSupplyNeeds", () => {
+  it("keeps one courier flowing while a container-only room is below the goal", () => {
+    const needs = computeSupplyNeeds({
+      op: makeSupplyOp("E2S37", { targetEnergy: 100_000 }),
+      targetVisible: true,
+      targetOwned: true,
+      targetHasStorage: false,
+      targetStorageEnergy: 0,
+      targetHasContainerSpace: true,
+      donorStorageEnergy: 500_000,
+    });
+    expect(needs).toEqual({ completed: false, desiredCouriers: 1 });
+  });
+
+  it("completes a container-only room once deliveredEnergy reaches targetEnergy", () => {
+    expect(
+      computeSupplyNeeds({
+        op: makeSupplyOp("E2S37", { targetEnergy: 100_000, deliveredEnergy: 100_000 }),
+        targetVisible: true,
+        targetOwned: true,
+        targetHasStorage: false,
+        targetStorageEnergy: 0,
+        targetHasContainerSpace: true,
+        donorStorageEnergy: 500_000,
+      }),
+    ).toEqual({ completed: true, desiredCouriers: 0 });
+  });
+
+  it("judges storage rooms by live stock against targetEnergy", () => {
+    const base = {
+      op: makeSupplyOp("E2S37", { targetEnergy: 100_000 }),
+      targetVisible: true,
+      targetOwned: true,
+      targetHasStorage: true,
+      targetHasContainerSpace: false,
+      donorStorageEnergy: 500_000,
+    };
+
+    expect(
+      computeSupplyNeeds({ ...base, targetStorageEnergy: 40_000 }),
+    ).toEqual({ completed: false, desiredCouriers: 1 });
+    expect(
+      computeSupplyNeeds({ ...base, targetStorageEnergy: 100_000 }),
+    ).toEqual({ completed: true, desiredCouriers: 0 });
+    expect(
+      computeSupplyNeeds({ ...base, targetStorageEnergy: 150_000 }),
+    ).toEqual({ completed: true, desiredCouriers: 0 });
+  });
+
+  it("stops couriers while the donor stays at or below minDonorStorage", () => {
+    expect(
+      computeSupplyNeeds({
+        op: makeSupplyOp("E2S37", { targetEnergy: 100_000, minDonorStorage: 150_000 }),
+        targetVisible: true,
+        targetOwned: true,
+        targetHasStorage: true,
+        targetStorageEnergy: 40_000,
+        targetHasContainerSpace: true,
+        donorStorageEnergy: 150_000,
+      }),
+    ).toEqual({ completed: false, desiredCouriers: 0 });
+
+    expect(
+      computeSupplyNeeds({
+        op: makeSupplyOp("E2S37", { targetEnergy: 100_000 }),
+        targetVisible: true,
+        targetOwned: true,
+        targetHasStorage: false,
+        targetStorageEnergy: 0,
+        targetHasContainerSpace: true,
+        donorStorageEnergy: 100_000,
+      }),
+    ).toEqual({ completed: false, desiredCouriers: 0 });
   });
 });
 
@@ -330,6 +478,61 @@ describe("planExpansionOperations", () => {
     expect(sendSpy).toHaveBeenCalledTimes(1);
     expect(busy.has("E1S37")).toBe(true);
   });
+
+  it("spawns couriers for supply_energy operations and completes them once storage hits the goal", () => {
+    const donorRoom = {
+      name: "E1S37",
+      controller: { my: true, level: 8 },
+      storage: { my: true, store: { [RESOURCE_ENERGY]: 400_000 } },
+      energyCapacityAvailable: 10_300,
+      find: () => [{ structureType: "spawn", my: true }],
+    } as unknown as Room;
+    const targetStorage = {
+      my: true,
+      store: { [RESOURCE_ENERGY]: 20_000 } as Record<string, number>,
+    };
+    const targetRoom = {
+      name: "E2S37",
+      controller: { my: true, level: 2 },
+      storage: targetStorage,
+      energyCapacityAvailable: 550,
+      find: () => [{ structureType: "spawn", my: true }],
+    } as unknown as Room;
+
+    globalScope["Game"] = {
+      time: 2018,
+      creeps: {},
+      rooms: { E1S37: donorRoom, E2S37: targetRoom },
+      map: { getRoomLinearDistance: () => 1 },
+    };
+
+    const op = makeSupplyOp("E2S37", { donorRoom: "E1S37", targetEnergy: 100_000 });
+    const spawnQueue = new SpawnQueue();
+    planExpansionOperations({ [op.id]: op }, [donorRoom, targetRoom], spawnQueue, 2018);
+
+    const requests = spawnQueue.getForColony("E1S37");
+    expect(requests.map((r) => r.role)).toEqual(["courier"]);
+    expect(requests[0]?.memory).toEqual({
+      targetRoom: "E2S37",
+      donorRoom: "E1S37",
+      waypoints: undefined,
+      waypointIdx: 0,
+      expandOpId: op.id,
+    });
+
+    // Storage reaches the goal: the operation completes and its requests clear.
+    targetStorage.store[RESOURCE_ENERGY] = 120_000;
+    globalScope["Game"] = {
+      time: 2019,
+      creeps: {},
+      rooms: { E1S37: donorRoom, E2S37: targetRoom },
+      map: { getRoomLinearDistance: () => 1 },
+    };
+    planExpansionOperations({ [op.id]: op }, [donorRoom, targetRoom], spawnQueue, 2019);
+    expect(op.status).toBe("completed");
+    expect(op.updatedAt).toBe(2019);
+    expect(spawnQueue.getForColony("E1S37")).toEqual([]);
+  });
 });
 
 describe("runExpansionCreeps", () => {
@@ -440,5 +643,135 @@ describe("runExpansionCreeps", () => {
     expect(courier.memory.working).toBe(false);
     expect(courier.memory.waypointIdx).toBe(0);
     expect(moveTargets[0]?.roomName).toBe("W2");
+  });
+
+  it("delivers couriers to the container closest to the controller and counts supply_energy progress", () => {
+    const nearContainer = {
+      structureType: "container",
+      pos: { x: 24, y: 25 },
+      store: { [RESOURCE_ENERGY]: 0, getFreeCapacity: () => 500 },
+    };
+    const farContainer = {
+      structureType: "container",
+      pos: { x: 2, y: 48 },
+      store: { [RESOURCE_ENERGY]: 0, getFreeCapacity: () => 500 },
+    };
+    const targetRoom = {
+      name: "E3S40",
+      controller: {
+        my: true,
+        pos: {
+          x: 25,
+          y: 25,
+          getRangeTo: (other: { x: number; y: number }) =>
+            Math.max(Math.abs(other.x - 25), Math.abs(other.y - 25)),
+        },
+      },
+      storage: null,
+      terminal: null,
+      find: (type: number) => (type === FIND_STRUCTURES ? [nearContainer, farContainer] : []),
+      getTerrain: () => ({ get: () => 0 }),
+    } as unknown as Room;
+
+    globalScope["RoomPosition"] = class {
+      x: number;
+      y: number;
+      roomName: string;
+      constructor(x: number, y: number, roomName: string) {
+        this.x = x;
+        this.y = y;
+        this.roomName = roomName;
+      }
+    };
+    globalScope["Game"] = {
+      time: 2026,
+      creeps: {},
+      rooms: { E3S40: targetRoom },
+      map: { getRoomLinearDistance: () => 1 },
+    };
+
+    const transferSpy = vi.fn(() => 0);
+    const courier = {
+      name: "courier_E1S37_2",
+      spawning: false,
+      pos: { roomName: "E3S40", isNearTo: () => true },
+      store: { [RESOURCE_ENERGY]: 500, getFreeCapacity: () => 0 },
+      memory: {
+        role: "courier",
+        targetRoom: "E3S40",
+        donorRoom: "E1S37",
+        working: true,
+        expandOpId: "op-supply-1",
+      },
+      transfer: transferSpy,
+    } as unknown as Creep;
+
+    const op = makeSupplyOp("E3S40", { targetEnergy: 100_000 });
+    runExpansionCreeps([courier], { "op-supply-1": op });
+
+    // The container next to the controller wins over the far corner one.
+    expect(transferSpy).toHaveBeenCalledTimes(1);
+    expect(transferSpy).toHaveBeenCalledWith(nearContainer, RESOURCE_ENERGY);
+    expect(op.params.deliveredEnergy).toBe(500);
+    expect(op.updatedAt).toBe(2026);
+  });
+
+  it("refuses to drain donor storage or donor containers once storage hits DONOR_STORAGE_RESERVE", () => {
+    const withdrawSpy = vi.fn(() => 0);
+    const donorContainer = {
+      id: "c-donor",
+      structureType: "container",
+      pos: { x: 10, y: 10, getRangeTo: () => 1 },
+      store: { [RESOURCE_ENERGY]: 1_500, getFreeCapacity: () => 500 },
+    };
+    const donorRoom = {
+      name: "E1S36",
+      storage: {
+        id: "st-donor",
+        my: true,
+        pos: { x: 20, y: 20 },
+        store: { [RESOURCE_ENERGY]: 100_000, getFreeCapacity: () => 900_000 },
+      },
+      terminal: null,
+      find: (type: number) => (type === FIND_STRUCTURES ? [donorContainer] : []),
+    } as unknown as Room;
+
+    globalScope["Game"] = {
+      time: 2030,
+      creeps: {},
+      rooms: { E1S36: donorRoom },
+      map: { getRoomLinearDistance: () => 1 },
+    };
+
+    const courier = {
+      name: "courier_E1S36_stop",
+      spawning: false,
+      pos: { roomName: "E1S36", isNearTo: () => true },
+      store: { [RESOURCE_ENERGY]: 0, getFreeCapacity: () => 800 },
+      memory: {
+        role: "courier",
+        targetRoom: "E2S37",
+        donorRoom: "E1S36",
+        working: false,
+        expandOpId: "op-supply-1",
+      },
+      withdraw: withdrawSpy,
+    } as unknown as Creep;
+
+    runExpansionCreeps([courier], { "op-supply-1": makeSupplyOp("E2S37") });
+
+    expect(withdrawSpy).not.toHaveBeenCalled();
+    expect(courier.memory.working).toBe(false);
+  });
+
+  it("skips road construction sites for pioneers below RCL 4 while keeping core and rampart sites", () => {
+    const road = { id: "road-1", my: true, structureType: "road", progress: 100 } as unknown as ConstructionSite;
+    const rampart = { id: "ramp-1", my: true, structureType: "rampart", progress: 0 } as unknown as ConstructionSite;
+    const spawn = { id: "spawn-1", my: true, structureType: "spawn", progress: 0 } as unknown as ConstructionSite;
+
+    expect(selectPioneerConstructionSite([road], 2)).toBeUndefined();
+    expect(selectPioneerConstructionSite([road, rampart], 2)?.id).toBe("ramp-1");
+    expect(selectPioneerConstructionSite([road, rampart, spawn], 2)?.id).toBe("spawn-1");
+    expect(selectPioneerConstructionSite([road], 4)?.id).toBe("road-1");
   });
 });
